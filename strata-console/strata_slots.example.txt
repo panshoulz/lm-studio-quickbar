@@ -1,0 +1,11 @@
+# Copy to strata_slots.txt and customize your 4 model slots.
+# Drop model folders inside %USERPROFILE%\Strata\Model\ (or press [M] in the console).
+MODEL_ROOT=%USERPROFILE%\Strata\Model
+M1_NAME=slot1
+M1_ARGS=--family qwen4-35b-a3b --model slot1 --custom-label slot1
+M2_NAME=slot2
+M2_ARGS=--family qwen4-35b-a3b --model slot2 --custom-label slot2
+M3_NAME=slot3
+M3_ARGS=--family qwen4-35b-a3b --model slot3 --custom-label slot3
+M4_NAME=slot4
+M4_ARGS=--family qwen4-35b-a3b --model slot4 --custom-label slot4

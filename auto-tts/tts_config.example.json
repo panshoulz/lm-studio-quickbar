@@ -1,0 +1,16 @@
+{
+  "gsv_root": "C:\\path\\to\\GPT-SoVITS",
+  "conv_dir": "%USERPROFILE%\\.lmstudio\\conversations",
+  "api_host": "127.0.0.1",
+  "api_port": 9880,
+  "gpt_weight_subdir": "GPT_weights_v2ProPlus",
+  "sovits_weight_subdir": "SoVITS_weights_v2ProPlus",
+  "ref_presets": {
+    "Default": {
+      "key": "default",
+      "wav": "C:\\path\\to\\GPT-SoVITS\\Reference Audio\\sample_5s.wav",
+      "text": "Replace with the exact transcript of your reference audio.",
+      "aux": []
+    }
+  }
+}

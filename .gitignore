@@ -2,4 +2,13 @@ __pycache__/
 *.py[cod]
 config.json
 quick_bar_pos.json
+auto-tts/tts_config.json
+auto-tts/tts_params.txt
+auto-tts/voice_history/
+strata-console/strata_slots.txt
+strata-console/strata_console_cfg.txt
 *.bak
+*.ckpt
+*.pth
+*.wav
+*.flac
