@@ -36,10 +36,28 @@ A lightweight, Windows-native companion suite for **LM Studio** containing three
    - **Voice (`語音`)**: open the console and click **「匯入權重」** anytime to separately pick `.ckpt` (GPT) and `.pth` (SoVITS).
    - **Strata**: if no model is installed yet, the console displays a step-by-step first-time model installation guide — press **`[M]`** to open the model folder.
 
-### Optional: Auto-Download Voice Model Pack (Hugging Face / Releases)
-Because GitHub has a 100 MB per-file limit, model weights are not bundled directly in git. To enable one-click auto-download in `Setup.bat`:
-1. Upload your `.ckpt`, `.pth`, and reference `.wav` to **Hugging Face** (or GitHub Releases).
-2. Copy `model_pack.example.json` → `model_pack.json` and paste the direct download URLs (`gpt_url`, `sovits_url`, `ref_wav_url`) and `ref_text`.
+### Optional: Auto-Download Voice Model Pack (Hugging Face)
+Because GitHub has a 100 MB per-file limit, model weights are not bundled directly in git. This repo includes an optional `model_pack.json` pointing to a community demo pack on Hugging Face ([panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model](https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model), strictly for non-commercial personal research/testing). You can check or uncheck it in `Setup.bat`, or replace the URLs with your own Hugging Face / GitHub Release weights.
+
+---
+
+## Transparency & Security / 權限與檔案異動說明
+
+Because this toolkit uses Windows `.bat`, `.vbs`, and `.ps1` scripts, here is the exact scope of what it modifies:
+- **Files created/edited**: Only inside your chosen install directory (default `%USERPROFILE%\LM_Tools`) and your Desktop `LM Studio` shortcut (original shortcut is backed up first).
+- **LM Studio install directory**: Never modified.
+- **Network traffic**: Strictly local (`127.0.0.1:9880` / `127.0.0.1:8080`), **no telemetry**. External downloads occur only if you explicitly enable `pip install` or the optional Hugging Face `model_pack.json` in `Setup.bat`.
+- **Easy uninstall**: Run `powershell -ExecutionPolicy Bypass -File .\install_shortcut.ps1 -Uninstall` to restore your original LM Studio shortcut, then delete your `LM_Tools` folder.
+
+---
+
+## Acknowledgments & Upstream Licenses / 上游開源專案致謝
+
+This project builds on and integrates with the following projects:
+- **[GPT-SoVITS](https://github.com/RVC-Boss/GPT-SoVITS)** (MIT License) — Voice cloning and `v2ProPlus` streaming TTS backend
+- **[LM Studio](https://lmstudio.ai/)** — Local LLM desktop application
+- **[NumPy](https://numpy.org/)** (BSD-3-Clause) & **[python-sounddevice](https://python-sounddevice.readthedocs.io/)** (MIT License) — Used by `auto-tts/` for real-time PCM audio playback
+- Third-party Strata CLI / endpoint tooling (users provide their own installation and models)
 
 ---
 

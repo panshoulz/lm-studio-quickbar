@@ -1,0 +1,12 @@
+{
+  "name": "Hoshino Ai v2ProPlus Demo Voice Pack (Non-Commercial Research)",
+  "preset_name": "溫柔日常 (Gentle Default)",
+  "prompt_lang": "ja",
+  "ref_text": "本当に？その言葉を聞いて、アイドルになることを決めた。",
+  "gpt_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_260518A-e50.ckpt",
+  "gpt_filename": "Hoshino_Ai_260518A-e50.ckpt",
+  "sovits_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_260518A_e25_s675.pth",
+  "sovits_filename": "Hoshino_Ai_260518A_e25_s675.pth",
+  "ref_wav_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/ref_1_gentle.wav",
+  "ref_wav_filename": "ref_1_gentle.wav"
+}

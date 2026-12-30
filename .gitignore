@@ -1,7 +1,6 @@
 __pycache__/
 *.py[cod]
 config.json
-model_pack.json
 quick_bar_pos.json
 auto-tts/tts_config.json
 auto-tts/tts_params.txt
