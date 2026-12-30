@@ -6,16 +6,31 @@ param(
 $ErrorActionPreference = 'Stop'
 $AppDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $VbsPath = Join-Path $AppDir 'launch_lm_with_bar.vbs'
+$CfgPath = Join-Path $AppDir 'config.json'
 $LmExe = Join-Path $env:LOCALAPPDATA 'Programs\LM Studio\LM Studio.exe'
+
+if (Test-Path $CfgPath) {
+  try {
+    $cfg = Get-Content -Raw -Encoding UTF8 $CfgPath | ConvertFrom-Json
+    if ($cfg.lm_exe -and (Test-Path $cfg.lm_exe)) {
+      $LmExe = $cfg.lm_exe
+    }
+  } catch {}
+}
+
+$DesktopDir = [Environment]::GetFolderPath('Desktop')
+if (-not $DesktopDir) {
+  $DesktopDir = Join-Path $env:USERPROFILE 'Desktop'
+}
 
 if (-not $ShortcutPath) {
   $candidates = @(
-    (Join-Path $env:USERPROFILE 'Desktop\LM Studio.exe.lnk'),
-    (Join-Path $env:USERPROFILE 'Desktop\LM Studio.lnk')
+    (Join-Path $DesktopDir 'LM Studio.exe.lnk'),
+    (Join-Path $DesktopDir 'LM Studio.lnk')
   )
   $ShortcutPath = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
   if (-not $ShortcutPath) {
-    $ShortcutPath = Join-Path $env:USERPROFILE 'Desktop\LM Studio.lnk'
+    $ShortcutPath = Join-Path $DesktopDir 'LM Studio.lnk'
   }
 }
 

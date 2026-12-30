@@ -92,6 +92,7 @@ if "%ANY_MODEL%"=="0" (
   echo     2. 把下載好的模型資料夾放進去（例如 %MODEL_ROOT%\my-model\）
   echo     3. 用記事本打開 strata_slots.txt，把 M1_NAME / M1_ARGS 改成你的模型
   echo     4. 回到這裡按 [1] 純文字啟動 或 [2] 含看圖啟動 即可使用！
+  echo     5. 如需在 LM Studio 內連接 Strata，請於 LM Studio 插件商店搜尋安裝：yuanjumay/strata-endpoint
 )
 echo ------------------------------------------------------------------------
 echo   [1] Start Text   / 啟動(純文字)     : %S1%

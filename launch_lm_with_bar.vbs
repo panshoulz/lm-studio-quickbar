@@ -4,31 +4,40 @@ Set fso = CreateObject("Scripting.FileSystemObject")
 appDir = fso.GetParentFolderName(WScript.ScriptFullName)
 barPy = fso.BuildPath(appDir, "lm_quick_bar.py")
 cfgJson = fso.BuildPath(appDir, "config.json")
-lmExe = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\LM Studio\LM Studio.exe")
+
+Function ReadConfigString(keyName)
+    Dim f, content, re, matches, val
+    ReadConfigString = ""
+    If Not fso.FileExists(cfgJson) Then Exit Function
+    On Error Resume Next
+    Set f = fso.OpenTextFile(cfgJson, 1, False)
+    content = f.ReadAll
+    f.Close
+    On Error GoTo 0
+    Set re = New RegExp
+    re.Pattern = """" & keyName & """\s*:\s*""([^""]+)"""
+    re.IgnoreCase = True
+    Set matches = re.Execute(content)
+    If matches.Count > 0 Then
+        val = Replace(matches(0).SubMatches(0), "\\", "\")
+        ReadConfigString = shell.ExpandEnvironmentStrings(val)
+    End If
+End Function
+
+lmExe = ReadConfigString("lm_exe")
+If lmExe = "" Or Not fso.FileExists(lmExe) Then
+    lmExe = shell.ExpandEnvironmentStrings("%LOCALAPPDATA%\Programs\LM Studio\LM Studio.exe")
+End If
 
 Function FindPythonw()
-    Dim p, re, matches, content, f, pyRoot, subDir, cand
+    Dim p, pyRoot, subDir, cand
     FindPythonw = ""
 
     ' 1. Check optional pythonw_path in config.json
-    If fso.FileExists(cfgJson) Then
-        On Error Resume Next
-        Set f = fso.OpenTextFile(cfgJson, 1, False)
-        content = f.ReadAll
-        f.Close
-        On Error GoTo 0
-        Set re = New RegExp
-        re.Pattern = """pythonw_path""\s*:\s*""([^""]+)"""
-        re.IgnoreCase = True
-        Set matches = re.Execute(content)
-        If matches.Count > 0 Then
-            p = Replace(matches(0).SubMatches(0), "\\", "\")
-            p = shell.ExpandEnvironmentStrings(p)
-            If fso.FileExists(p) Then
-                FindPythonw = p
-                Exit Function
-            End If
-        End If
+    p = ReadConfigString("pythonw_path")
+    If p <> "" And fso.FileExists(p) Then
+        FindPythonw = p
+        Exit Function
     End If
 
     ' 2. Check PATH via where.exe

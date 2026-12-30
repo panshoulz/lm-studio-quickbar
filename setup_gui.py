@@ -51,9 +51,8 @@ def _load_model_pack():
     return None
 
 
-def _download_file(url, dst_path, log_fn):
+def _download_once(url, dst_path, log_fn):
     os.makedirs(os.path.dirname(dst_path), exist_ok=True)
-    log_fn(f"正在下載：{os.path.basename(dst_path)} ...")
     req = urllib.request.Request(url, headers={"User-Agent": "LM-Studio-QuickBar-Setup/1.0"})
     with urllib.request.urlopen(req, timeout=120) as resp, open(dst_path, "wb") as out:
         total = resp.headers.get("Content-Length")
@@ -71,7 +70,31 @@ def _download_file(url, dst_path, log_fn):
                 if pct >= last_pct + 20:
                     last_pct = pct
                     log_fn(f"  進度：{pct}% ({got / 1048576:.1f} / {total / 1048576:.1f} MB)")
-    log_fn(f"下載完成：{dst_path}")
+
+
+def _download_file(url, dst_path, log_fn, use_hf_mirror=False):
+    candidates = []
+    if use_hf_mirror and "https://huggingface.co/" in url:
+        candidates.append(url.replace("https://huggingface.co/", "https://hf-mirror.com/", 1))
+        candidates.append(url)
+    else:
+        candidates.append(url)
+        if "https://huggingface.co/" in url:
+            candidates.append(url.replace("https://huggingface.co/", "https://hf-mirror.com/", 1))
+
+    last_err = None
+    for idx, cand_url in enumerate(candidates):
+        try:
+            tag = "HF 鏡像" if "hf-mirror.com" in cand_url else "官方來源"
+            log_fn(f"正在下載（{tag}）：{os.path.basename(dst_path)} ...")
+            _download_once(cand_url, dst_path, log_fn)
+            log_fn(f"下載完成：{dst_path}")
+            return
+        except Exception as e:
+            last_err = e
+            if idx + 1 < len(candidates):
+                log_fn(f"  [重試] {tag}連線失敗，自動切換備援來源...")
+    raise last_err
 
 
 def deploy_all(opts, log_fn):
@@ -82,6 +105,7 @@ def deploy_all(opts, log_fn):
     install_deps = bool(opts.get("install_deps", True))
     install_shortcut = bool(opts.get("install_shortcut", True))
     use_model_pack = bool(opts.get("use_model_pack", False))
+    use_hf_mirror = bool(opts.get("use_hf_mirror", False))
     local_gpt = opts.get("local_gpt", "").strip()
     local_sovits = opts.get("local_sovits", "").strip()
     local_ref_wav = opts.get("local_ref_wav", "").strip()
@@ -122,6 +146,7 @@ def deploy_all(opts, log_fn):
     pyw_path = _detect_pythonw(gsv_root)
     qb_cfg = {
         "target_process": os.path.basename(lm_exe) if lm_exe else "LM Studio.exe",
+        "lm_exe": lm_exe,
         "pythonw_path": pyw_path,
         "dock_mode": "center-left",
         "dock_offset_y": 6,
@@ -165,16 +190,18 @@ def deploy_all(opts, log_fn):
                     pack["gpt_url"],
                     os.path.join(gpt_dst_dir, pack.get("gpt_filename", "preset_gpt.ckpt")),
                     log_fn,
+                    use_hf_mirror=use_hf_mirror,
                 )
             if pack.get("sovits_url"):
                 _download_file(
                     pack["sovits_url"],
                     os.path.join(sovits_dst_dir, pack.get("sovits_filename", "preset_sovits.pth")),
                     log_fn,
+                    use_hf_mirror=use_hf_mirror,
                 )
             if pack.get("ref_wav_url"):
                 ref_path = os.path.join(ref_dst_dir, pack.get("ref_wav_filename", "preset_ref.wav"))
-                _download_file(pack["ref_wav_url"], ref_path, log_fn)
+                _download_file(pack["ref_wav_url"], ref_path, log_fn, use_hf_mirror=use_hf_mirror)
                 pname = pack.get("preset_name", "預裝語音")
                 ref_presets[pname] = {
                     "key": "preset",
@@ -279,7 +306,7 @@ class SetupWizard:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("LM Studio QuickBar 一鍵部署精靈")
-        self.root.geometry("680x650")
+        self.root.geometry("680x680")
         self.root.resizable(False, False)
 
         self.pack = _load_model_pack()
@@ -294,6 +321,7 @@ class SetupWizard:
         self.install_deps_var = tk.BooleanVar(value=True)
         self.install_shortcut_var = tk.BooleanVar(value=True)
         self.use_model_pack_var = tk.BooleanVar(value=bool(self.pack))
+        self.use_hf_mirror_var = tk.BooleanVar(value=False)
 
         self._build_ui()
 
@@ -348,6 +376,11 @@ class SetupWizard:
                 box,
                 text=f"自動從 model_pack.json 下載預裝模型包（{self.pack.get('name', 'Voice Pack')}）",
                 variable=self.use_model_pack_var,
+            ).pack(anchor="w", pady=(0, 2))
+            ttk.Checkbutton(
+                box,
+                text="優先使用 HF 鏡像加速（hf-mirror.com，國內網路推薦；直連失敗也會自動切換）",
+                variable=self.use_hf_mirror_var,
             ).pack(anchor="w", pady=(0, 6))
         else:
             ttk.Label(
@@ -449,6 +482,7 @@ class SetupWizard:
             "install_deps": self.install_deps_var.get(),
             "install_shortcut": self.install_shortcut_var.get(),
             "use_model_pack": self.use_model_pack_var.get(),
+            "use_hf_mirror": self.use_hf_mirror_var.get(),
             "local_gpt": self.local_gpt_var.get(),
             "local_sovits": self.local_sovits_var.get(),
             "local_ref_wav": self.local_ref_wav_var.get(),
@@ -464,7 +498,8 @@ class SetupWizard:
                     "1. 雙擊桌面「LM Studio」圖示，標題列就會自動出現迷你快捷條。\n"
                     "   （若平時點工作列圖示，請取消舊釘選再把桌面這顆重釘回去）\n"
                     "2. 點快捷條「語音」→ 打開控制台後，可按「匯入權重」分別選入 .ckpt 與 .pth。\n"
-                    "3. 點快捷條「Strata」→ 若尚未安裝模型，畫面會引導你按 [M] 開啟模型資料夾放入模型。"
+                    "3. 點快捷條「Strata」→ 若尚未安裝模型，畫面會引導你按 [M] 開啟模型資料夾放入模型；\n"
+                    "   若要在 LM Studio 內連接 Strata，請於 LM Studio 插件商店搜尋安裝 yuanjumay/strata-endpoint。"
                 )
                 self.root.after(0, lambda: messagebox.showinfo("部署完成", guide))
             except Exception as e:

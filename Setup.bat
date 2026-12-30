@@ -18,6 +18,12 @@ if not defined PY_EXE (
 )
 
 if not defined PY_EXE (
+  for /d %%D in ("%USERPROFILE%\GPT-SoVITS*" "C:\GPT-SoVITS*" "D:\GPT-SoVITS*") do (
+    if exist "%%D\runtime\python.exe" if not defined PY_EXE set "PY_EXE=%%D\runtime\python.exe"
+  )
+)
+
+if not defined PY_EXE (
   echo [錯誤] 找不到 Python 3.8+。
   echo 請先安裝官方 Python（安裝時勾選 Add Python to PATH）：https://www.python.org/downloads/
   echo 或將 GPT-SoVITS 內建的 runtime\python.exe 加入環境變數後重試。
