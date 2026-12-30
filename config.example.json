@@ -1,5 +1,6 @@
 {
   "target_process": "LM Studio.exe",
+  "pythonw_path": "",
   "dock_mode": "center-left",
   "dock_offset_y": 6,
   "show_vram": true,
@@ -7,13 +8,13 @@
   "buttons": [
     {
       "label": "Voice",
-      "launch": "C:\\path\\to\\start_voice_tts.bat",
+      "launch": "C:\\path\\to\\auto-tts\\start_auto_tts.bat",
       "port": 9880,
-      "toggle_stop_cmd": "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*api_v2.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+      "toggle_stop_cmd": "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*api_v2.py*' -or $_.CommandLine -like '*lm_auto_tts.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
     },
     {
       "label": "Strata",
-      "launch": "C:\\path\\to\\strata_console.bat",
+      "launch": "C:\\path\\to\\strata-console\\strata_console.bat",
       "port": 8080,
       "toggle_stop_cmd": ""
     }

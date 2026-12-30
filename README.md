@@ -12,14 +12,27 @@ A lightweight, Windows-native companion suite for **LM Studio** containing three
 
 ---
 
+## Requirements / 環境需求
+
+- **QuickBar (`lm_quick_bar.py`)**: Windows 10/11 + Python 3.8+ (standard library only, **zero pip dependencies**).
+  - Using a portable Python (e.g. GPT-SoVITS `runtime\pythonw.exe`) or Python not on `PATH`? Set `"pythonw_path"` in `config.json`.
+  - Non-NVIDIA GPU (AMD / Intel)? Set `"show_vram": false` in `config.json` to hide the VRAM label.
+- **Auto-TTS (`auto-tts/`)**: Requires `numpy` and `sounddevice` (for streaming PCM playback):
+  ```powershell
+  pip install -r auto-tts\requirements.txt
+  ```
+
+---
+
 ## Quick Start / 快速開始
 
 ### 1. Titlebar QuickBar (Root Folder)
 ```powershell
 Copy-Item config.example.json config.json
-# Edit config.json to point buttons to auto-tts\start_auto_tts.bat and strata-console\strata_console.bat
+# Edit config.json to point buttons to your .bat/.exe scripts (and optional pythonw_path)
 powershell -ExecutionPolicy Bypass -File .\install_shortcut.ps1
 ```
+- **Important / 重要提醒**：If you normally launch LM Studio from a **Taskbar pinned icon**, unpin the old icon first and re-pin the updated Desktop shortcut — otherwise Windows will keep launching the old unlinked shortcut!
 - Restore original LM Studio shortcut anytime: `powershell -ExecutionPolicy Bypass -File .\install_shortcut.ps1 -Uninstall`
 - Drag `⠿` to reposition; double-click `⠿` to reset to center-left of title bar.
 
@@ -27,8 +40,8 @@ powershell -ExecutionPolicy Bypass -File .\install_shortcut.ps1
 ```powershell
 Copy-Item auto-tts\tts_config.example.json auto-tts\tts_config.json
 ```
-1. Edit `auto-tts\tts_config.json`: set `gsv_root` to your local GPT-SoVITS folder and add your own reference audio path & transcript under `ref_presets`.
-2. Run `auto-tts\start_auto_tts.bat`.
+1. Edit `auto-tts\tts_config.json`: set `gsv_root` to your local GPT-SoVITS folder and configure at least one valid reference `.wav` + transcript under `ref_presets`.
+2. Run `auto-tts\start_auto_tts.bat` (automatically reads `gsv_root`, `api_host`, and `api_port` from `tts_config.json`).
 3. Click **「匯入權重」** in the console to separately pick your **GPT (`.ckpt`)** and **SoVITS (`.pth`)** weight files — they are automatically copied into your GPT-SoVITS weights folders and refreshed in the dropdowns.
 
 ### 3. Strata Console (`strata-console/`)
@@ -36,7 +49,7 @@ Copy-Item auto-tts\tts_config.example.json auto-tts\tts_config.json
 Copy-Item strata-console\strata_slots.example.txt strata-console\strata_slots.txt
 ```
 1. Run `strata-console\strata_console.bat`.
-2. Press **`[M]`** to open the `Strata\Model` folder and drop in your model directories, then configure slot names/args in `strata_slots.txt`.
+2. Press **`[M]`** to open the `Strata\Model` folder and drop in your model directories, then edit `strata_slots.txt` to match your model names and `--family` / `--model` arguments.
 
 ---
 

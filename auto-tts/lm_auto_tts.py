@@ -423,10 +423,22 @@ def _build_payload(text, streaming_mode):
     return json.dumps(payload).encode("utf-8")
 
 
+def _prepare_tts_text(text):
+    t = str(text or "").strip()
+    if not t:
+        return ""
+    if state.get("text_lang", "zh") in ("zh", "yue", "auto"):
+        return _clean_zh_tts(t)
+    return _RE_WS.sub(" ", t).strip()
+
+
 def synth_non_stream(text):
     """Non-streaming WAV request with keep-alive and single retry."""
     global _http_conn
-    cleaned = _clean_zh_tts(text)
+    ref_wav, _, _, _ = _get_active_ref()
+    if not ref_wav or not os.path.isfile(ref_wav):
+        raise RuntimeError("請先在 tts_config.json 設定正確的參考音訊 .wav 路徑")
+    cleaned = _prepare_tts_text(text)
     if not cleaned:
         return b""
     body = _build_payload(cleaned, streaming_mode=0)
@@ -454,7 +466,10 @@ def synth_non_stream(text):
 def synth_stream_to_player(text, mode, play=True, pcm_sink=None, sid=None):
     """Stream raw PCM16 chunks directly from /tts into play_q as they arrive."""
     global _http_conn
-    cleaned = _clean_zh_tts(text)
+    ref_wav, _, _, _ = _get_active_ref()
+    if not ref_wav or not os.path.isfile(ref_wav):
+        raise RuntimeError("請先在 tts_config.json 設定正確的參考音訊 .wav 路徑")
+    cleaned = _prepare_tts_text(text)
     if not cleaned:
         return False
     body = _build_payload(cleaned, streaming_mode=mode)
