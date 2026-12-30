@@ -74,6 +74,17 @@ if not REF_PRESETS:
         }
     }
 REF_KEY_TO_LABEL = {v["key"]: k for k, v in REF_PRESETS.items()}
+
+
+def _save_ref_preset_to_config(label, cfg):
+    data = _load_app_config()
+    presets = data.get("ref_presets")
+    if not isinstance(presets, dict):
+        presets = {}
+    presets[label] = cfg
+    data["ref_presets"] = presets
+    with open(TTS_CONFIG_FILE, "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
 _FIRST_REF_CFG = next(iter(REF_PRESETS.values()))
 REF_WAV = _FIRST_REF_CFG["wav"]
 REF_TEXT = _FIRST_REF_CFG["text"]
@@ -1398,10 +1409,12 @@ def _build_ui():
     mcol2 = ttk.Frame(row_mode)
     mcol2.pack(side="left")
     ttk.Label(mcol2, text="參考語氣（聲音表情）：").pack(anchor="w")
+    ref_row = ttk.Frame(mcol2)
+    ref_row.pack(fill="x", pady=2)
     cb_ref = ttk.Combobox(
-        mcol2, textvariable=ref_var, values=list(REF_PRESETS.keys()), state="readonly", width=28
+        ref_row, textvariable=ref_var, values=list(REF_PRESETS.keys()), state="readonly", width=23
     )
-    cb_ref.pack(pady=2)
+    cb_ref.pack(side="left")
 
     def on_ref(_event):
         lbl = ref_var.get()
@@ -1412,6 +1425,79 @@ def _build_ui():
             status_var.set(f"已切換參考語氣：{lbl}")
 
     cb_ref.bind("<<ComboboxSelected>>", on_ref)
+
+    def open_import_ref():
+        dlg = tk.Toplevel(root)
+        dlg.title("匯入參考音訊 (.wav)")
+        dlg.geometry("520x235")
+        dlg.resizable(False, False)
+        dlg.transient(root)
+        dlg.grab_set()
+
+        wav_var = tk.StringVar(value="")
+        name_var = tk.StringVar(value="")
+        txt_var = tk.StringVar(value="")
+
+        def pick_wav():
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="選擇 3-8 秒乾淨參考音訊 (.wav)",
+                filetypes=[("WAV 音訊 (*.wav)", "*.wav"), ("所有檔案", "*.*")],
+            )
+            if p:
+                wav_var.set(p)
+                if not name_var.get().strip():
+                    name_var.set(os.path.splitext(os.path.basename(p))[0][:20])
+
+        def do_import_ref():
+            src = wav_var.get().strip()
+            lbl = name_var.get().strip()
+            rtxt = txt_var.get().strip()
+            if not src or not os.path.isfile(src):
+                messagebox.showerror("錯誤", "請先選擇有效的 .wav 參考音訊檔。", parent=dlg)
+                return
+            if not lbl:
+                lbl = os.path.splitext(os.path.basename(src))[0][:20]
+            try:
+                os.makedirs(REF_DIR, exist_ok=True)
+                dst = os.path.join(REF_DIR, os.path.basename(src))
+                if os.path.abspath(src) != os.path.abspath(dst):
+                    shutil.copy2(src, dst)
+                key = f"custom_{int(time.time())}"
+                cfg = {"key": key, "wav": dst, "text": rtxt, "aux": []}
+                REF_PRESETS[lbl] = cfg
+                REF_KEY_TO_LABEL[key] = lbl
+                _save_ref_preset_to_config(lbl, cfg)
+                cb_ref.configure(values=list(REF_PRESETS.keys()))
+                ref_var.set(lbl)
+                state["ref_preset"] = key
+                save_config()
+                status_var.set(f"已匯入並套用參考語氣：{lbl}")
+                dlg.destroy()
+            except Exception as e:
+                messagebox.showerror("匯入失敗", str(e), parent=dlg)
+
+        pad = ttk.Frame(dlg, padding=12)
+        pad.pack(fill="both", expand=True)
+        ttk.Label(pad, text="① 參考音訊檔 (.wav，建議 4-7 秒乾淨人聲)：").pack(anchor="w")
+        r1 = ttk.Frame(pad)
+        r1.pack(fill="x", pady=(2, 8))
+        ttk.Entry(r1, textvariable=wav_var, state="readonly").pack(side="left", fill="x", expand=True)
+        ttk.Button(r1, text="選擇 .wav…", command=pick_wav, width=11).pack(side="left", padx=(6, 0))
+
+        ttk.Label(pad, text="② 語氣名稱（顯示在下拉選單）：").pack(anchor="w")
+        ttk.Entry(pad, textvariable=name_var).pack(fill="x", pady=(2, 8))
+
+        ttk.Label(pad, text="③ 參考音訊對應台詞（準確台詞可大幅減少亂碼）：").pack(anchor="w")
+        ttk.Entry(pad, textvariable=txt_var).pack(fill="x", pady=(2, 10))
+
+        r_btn = ttk.Frame(pad)
+        r_btn.pack(fill="x")
+        ttk.Button(r_btn, text="匯入並套用", command=do_import_ref).pack(side="left")
+        ttk.Button(r_btn, text="開啟參考目錄", command=lambda: os.startfile(REF_DIR) if os.path.isdir(REF_DIR) else None).pack(side="left", padx=8)
+        ttk.Button(r_btn, text="取消", command=dlg.destroy).pack(side="right")
+
+    ttk.Button(ref_row, text="匯入參考音", command=open_import_ref, width=10).pack(side="left", padx=(6, 0))
 
     def add_slider(label, desc, key, lo, hi, step, init, is_int=False):
         fr = ttk.Frame(main_panel)
