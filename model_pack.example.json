@@ -1,0 +1,12 @@
+{
+  "name": "Example Voice Pack",
+  "preset_name": "Default Voice",
+  "prompt_lang": "ja",
+  "ref_text": "Replace with the exact transcript of your reference audio.",
+  "gpt_url": "",
+  "gpt_filename": "my_voice_gpt.ckpt",
+  "sovits_url": "",
+  "sovits_filename": "my_voice_sovits.pth",
+  "ref_wav_url": "",
+  "ref_wav_filename": "my_voice_ref.wav"
+}

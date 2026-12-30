@@ -24,7 +24,26 @@ A lightweight, Windows-native companion suite for **LM Studio** containing three
 
 ---
 
-## Quick Start / 快速開始
+## One-Click GUI Setup (Recommended) / 傻瓜式一鍵圖形化安裝（推薦）
+
+1. Download or clone this repository and double-click **`Setup.bat`**.
+2. In the setup window:
+   - Choose where to install all tools (default: `%USERPROFILE%\LM_Tools` — never modifies LM Studio's install folder).
+   - Confirm auto-detected **LM Studio.exe** and optionally pick your **GPT-SoVITS** folder & local `.ckpt` / `.pth` / `.wav` files (or let it auto-download from `model_pack.json`).
+   - Click **「開始一鍵部署」** — it creates all folders, writes every `config.json` / `tts_config.json`, checks `numpy` & `sounddevice`, and binds your Desktop LM Studio shortcut automatically!
+3. Double-click your **LM Studio** Desktop icon → the titlebar QuickBar appears automatically!
+   - **Taskbar users**: unpin the old Taskbar icon and re-pin the updated Desktop shortcut.
+   - **Voice (`語音`)**: open the console and click **「匯入權重」** anytime to separately pick `.ckpt` (GPT) and `.pth` (SoVITS).
+   - **Strata**: if no model is installed yet, the console displays a step-by-step first-time model installation guide — press **`[M]`** to open the model folder.
+
+### Optional: Auto-Download Voice Model Pack (Hugging Face / Releases)
+Because GitHub has a 100 MB per-file limit, model weights are not bundled directly in git. To enable one-click auto-download in `Setup.bat`:
+1. Upload your `.ckpt`, `.pth`, and reference `.wav` to **Hugging Face** (or GitHub Releases).
+2. Copy `model_pack.example.json` → `model_pack.json` and paste the direct download URLs (`gpt_url`, `sovits_url`, `ref_wav_url`) and `ref_text`.
+
+---
+
+## Manual Setup / 手動設定方式
 
 ### 1. Titlebar QuickBar (Root Folder)
 ```powershell

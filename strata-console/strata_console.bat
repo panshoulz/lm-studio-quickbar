@@ -75,11 +75,24 @@ call :refresh_vram
 
 :menu
 cls
+set "ANY_MODEL=0"
+if exist "%M1_DIR%" set "ANY_MODEL=1"
+if exist "%M2_DIR%" set "ANY_MODEL=1"
+if exist "%M3_DIR%" set "ANY_MODEL=1"
+if exist "%M4_DIR%" set "ANY_MODEL=1"
 echo ========================================================================
 echo   Strata Console ^| Slot[%SLOT%]: %MODEL_NAME% [%MODEL_STATE%]
 echo   CTX: %CTX% ^| KV: %KV% ^| THINK: %THINK% ^| T: %S_TEMP% ^| Mode: %LAST_MODE%
 echo   VRAM: %GPU_VRAM% ^| Code: %LAST_CODE% ^| %LAST_TIME%
 echo   Models: %MODEL_ROOT%
+if "%ANY_MODEL%"=="0" (
+  echo ------------------------------------------------------------------------
+  echo   [首次使用提示] 目前尚未偵測到任何已安裝的 Strata 模型！
+  echo     1. 請先按 [M] 開啟模型總資料夾：%MODEL_ROOT%
+  echo     2. 把下載好的模型資料夾放進去（例如 %MODEL_ROOT%\my-model\）
+  echo     3. 用記事本打開 strata_slots.txt，把 M1_NAME / M1_ARGS 改成你的模型
+  echo     4. 回到這裡按 [1] 純文字啟動 或 [2] 含看圖啟動 即可使用！
+)
 echo ------------------------------------------------------------------------
 echo   [1] Start Text   / 啟動(純文字)     : %S1%
 echo   [2] Start Vision / 啟動(含看圖)     : %S2%
@@ -149,8 +162,17 @@ if not exist "%STRATA%" (
   goto menu
 )
 if not exist "%MODEL_DIR%" (
-  echo [Error] Model folder not found: %MODEL_DIR%
-  echo Press [M] to open %MODEL_ROOT% and place your model folder there.
+  echo.
+  echo ========================================================================
+  echo [尚未安裝模型] 找不到目前槽位 [%SLOT%] 的模型資料夾：
+  echo   %MODEL_DIR%
+  echo.
+  echo 請照以下步驟完成第一次安裝模型：
+  echo   1. 回到主選單按 [M] 開啟模型資料夾（%MODEL_ROOT%）
+  echo   2. 將你下載的 Strata 模型資料夾放進該目錄
+  echo   3. 編輯 strata_slots.txt，確認 M%SLOT%_NAME 與 M%SLOT%_ARGS 對應正確
+  echo   4. 再按 [1] 或 [2] 啟動模型！
+  echo ========================================================================
   pause
   goto menu
 )
