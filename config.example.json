@@ -1,0 +1,21 @@
+{
+  "target_process": "LM Studio.exe",
+  "dock_mode": "center-left",
+  "dock_offset_y": 6,
+  "show_vram": true,
+  "poll_interval_sec": 2.0,
+  "buttons": [
+    {
+      "label": "Voice",
+      "launch": "C:\\path\\to\\start_voice_tts.bat",
+      "port": 9880,
+      "toggle_stop_cmd": "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*api_v2.py*' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }"
+    },
+    {
+      "label": "Strata",
+      "launch": "C:\\path\\to\\strata_console.bat",
+      "port": 8080,
+      "toggle_stop_cmd": ""
+    }
+  ]
+}

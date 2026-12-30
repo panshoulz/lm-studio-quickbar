@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+config.json
+quick_bar_pos.json
+*.bak
