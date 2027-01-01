@@ -8,8 +8,8 @@ A lightweight, Windows-native companion suite for **LM Studio** containing three
 
 | 模組 / Module | 功能說明 | 需要什麼？ / Requirements | 必裝？ |
 | :--- | :--- | :--- | :---: |
-| **1. Titlebar QuickBar** (`lm_quick_bar.py`) | 貼在 LM Studio 標題列的零依賴浮動快捷條（支援多螢幕 / 高 DPI / 即時顯存 VRAM 監控 / 隨 LM Studio 自動開關） | Windows 10/11 + LM Studio + Python 3.8+（零額外套件） | 核心 |
-| **2. Auto-TTS 語音控制台** (`auto-tts/`) | 即時監聽 LM Studio 回覆並透過 GPT-SoVITS 低延遲串流朗讀，內建歷史紀錄側邊欄、語氣切換、獨立 `.ckpt`/`.pth` 權重匯入與 `.wav` 參考音匯入 | 另外自備 **GPT-SoVITS v2Pro** 整合包 + `numpy` / `sounddevice` | 選配 |
+| **1. Titlebar QuickBar** (`lm_quick_bar.py`) | 貼在 LM Studio 標題列的零依賴浮動快捷條（支援多螢幕 / 高 DPI / 即時 VRAM / 語音 `停止・重讀・Reset` / Server 紅黃綠 LED 狀態燈與卸載浮動通知 / 隨 LM Studio 自動開關） | Windows 10/11 + LM Studio + Python 3.8+（零額外套件） | 核心 |
+| **2. Auto-TTS 語音控制台** (`auto-tts/`) | 即時監聽 LM Studio 回覆並透過 GPT-SoVITS 低延遲串流朗讀，內建智慧過濾程式碼與 `/指令`、即時靜音壓縮、歷史紀錄側邊欄、語氣切換與獨立權重／參考音匯入 | 另外自備 **GPT-SoVITS v2Pro** 整合包 + `numpy` / `sounddevice` | 選配 |
 | **3. Strata 控制台** (`strata-console/`) | 互動式批次切換工具，含即時 VRAM 顯示、`CTX / KV / Think / Temp / Slot` 切換與一鍵重啟 | 另外自備 **Strata** + LM Studio 插件 **`yuanjumay/strata-endpoint`** | 選配 |
 
 > **只想用標題列快捷條 + VRAM 監控？** 完全不需要安裝 GPT-SoVITS 或 Strata，直接執行 `Setup.bat` 時把語音路徑留空即可！

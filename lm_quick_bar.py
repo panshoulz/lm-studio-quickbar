@@ -8,6 +8,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import urllib.request
 
 # Enable DPI awareness so Win32 GetWindowRect matches Tkinter geometry 1:1 on 2K/4K scaling.
 try:
@@ -254,7 +255,13 @@ class QuickBar:
         self.dock_mode = str(self.cfg.get("dock_mode", "center-left"))
         self.dock_offset_y = int(self.cfg.get("dock_offset_y", 6))
         self.show_vram = bool(self.cfg.get("show_vram", True))
-        self.poll_sec = max(0.5, float(self.cfg.get("poll_interval_sec", 2.0)))
+        self.poll_sec = max(0.5, float(self.cfg.get("poll_interval_sec", 1.5)))
+        self._voice_btn_idx = None
+        self._server_btn_idx = None
+        self._voice_resetting = False
+        self._prev_server_state = "init"
+        self._toast_win = None
+        self._toast_after_id = None
 
         self.collapsed = False
         self._dragging = False
@@ -302,12 +309,16 @@ class QuickBar:
         self.body.pack(side="left")
 
         self._btn_items = []
+        self.stop_btn = None
+        self.replay_btn = None
+        self.reset_btn = None
+        self.server_led = None
         for idx, bcfg in enumerate(self.cfg.get("buttons", [])):
             label = str(bcfg.get("label", f"Btn{idx+1}"))
             port = bcfg.get("port")
             init_txt = f"○ {label}" if port else label
             btn = self._make_btn(self.body, init_txt, lambda i=idx: self._on_btn_click(i))
-            btn.pack(side="left", padx=(2 if idx == 0 else 0, 4))
+            btn.pack(side="left", padx=(2 if idx == 0 else 0, 2 if port == 9880 else 4))
             self._btn_items.append(
                 {
                     "widget": btn,
@@ -318,6 +329,30 @@ class QuickBar:
                     "active": False,
                 }
             )
+            if port == 9880 and self._voice_btn_idx is None:
+                self._voice_btn_idx = idx
+                self.stop_btn = self._make_btn(self.body, "停止", self._on_voice_stop, padx=5)
+                self.stop_btn.pack(side="left", padx=(0, 2))
+                self.replay_btn = self._make_btn(self.body, "重讀", self._on_voice_replay, padx=5)
+                self.replay_btn.pack(side="left", padx=(0, 2))
+                self.reset_btn = self._make_btn(self.body, "Reset", self._on_voice_reset, padx=5)
+                self.reset_btn.pack(side="left", padx=(0, 4))
+            elif port == 8080 and self._server_btn_idx is None:
+                self._server_btn_idx = idx
+                self.server_led = tk.Label(
+                    self.body,
+                    text="● 已卸載 ▾",
+                    bg=self.BTN_BG,
+                    fg=self.RED,
+                    font=("Segoe UI", 9, "bold"),
+                    cursor="hand2",
+                    padx=6,
+                    pady=2,
+                )
+                self.server_led.pack(side="left", padx=(0, 4))
+                self.server_led.bind("<Button-1>", self._open_server_menu)
+                self.server_led.bind("<Enter>", lambda _e: self.server_led.configure(bg=self.BTN_HOVER))
+                self.server_led.bind("<Leave>", lambda _e: self.server_led.configure(bg=self.BTN_BG))
 
         self.vram_lbl = None
         if self.show_vram:
@@ -483,16 +518,165 @@ class QuickBar:
             self.body.pack(side="left", after=self.grip)
             self.fold_btn.configure(text="▾")
 
-    def _apply_status(self, states, used_gb, total_gb):
+    def _voice_trigger_dir(self):
+        if self._voice_btn_idx is not None:
+            launch = os.path.expandvars(str(self._btn_items[self._voice_btn_idx].get("launch", "")))
+            if launch and os.path.isfile(launch):
+                return os.path.dirname(launch)
+        return os.path.join(APP_DIR, "auto-tts")
+
+    def _on_voice_stop(self):
+        if self._voice_btn_idx is None or not self._btn_items[self._voice_btn_idx]["active"]:
+            if self.stop_btn:
+                self.stop_btn.configure(text="未開啟", fg=self.RED)
+                self.root.after(800, lambda: self._alive and self.stop_btn.configure(text="停止", fg=self.FG))
+            return
+        try:
+            trig = os.path.join(self._voice_trigger_dir(), ".stop_trigger")
+            os.makedirs(os.path.dirname(trig), exist_ok=True)
+            with open(trig, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+            self.stop_btn.configure(text="已停止", fg=self.AMBER)
+            self.root.after(800, lambda: self._alive and self.stop_btn.configure(text="停止", fg=self.FG))
+        except Exception:
+            pass
+
+    def _on_voice_replay(self):
+        if self._voice_btn_idx is None or not self._btn_items[self._voice_btn_idx]["active"]:
+            if self.replay_btn:
+                self.replay_btn.configure(text="未開啟", fg=self.RED)
+                self.root.after(800, lambda: self._alive and self.replay_btn.configure(text="重讀", fg=self.FG))
+            return
+        try:
+            trig = os.path.join(self._voice_trigger_dir(), ".replay_trigger")
+            os.makedirs(os.path.dirname(trig), exist_ok=True)
+            with open(trig, "w", encoding="utf-8") as f:
+                f.write(str(time.time()))
+            self.replay_btn.configure(text="重讀中", fg=self.GREEN)
+            self.root.after(800, lambda: self._alive and self.replay_btn.configure(text="重讀", fg=self.FG))
+        except Exception:
+            pass
+
+    def _on_voice_reset(self):
+        if self._voice_btn_idx is None or self._voice_resetting:
+            return
+        item = self._btn_items[self._voice_btn_idx]
+        self._voice_resetting = True
+        if self.reset_btn:
+            self.reset_btn.configure(fg=self.AMBER)
+        item["widget"].configure(text="… 重啟中", fg=self.AMBER)
+
+        def _do():
+            try:
+                if item.get("stop_cmd"):
+                    _run_stop(item["stop_cmd"])
+                time.sleep(0.6)
+                if item.get("launch"):
+                    _run_launch(item["launch"])
+            finally:
+                self._voice_resetting = False
+                if self._alive:
+                    try:
+                        self.root.after(3000, self.refresh_now)
+                    except Exception:
+                        pass
+
+        threading.Thread(target=_do, daemon=True).start()
+
+    def _show_toast(self, msg, accent=None, duration_ms=3200):
         if not self._alive:
             return
-        for item, is_on in zip(self._btn_items, states):
+        accent = accent or self.GREEN
+        try:
+            if self._toast_after_id is not None:
+                self.root.after_cancel(self._toast_after_id)
+                self._toast_after_id = None
+            if self._toast_win is not None:
+                try:
+                    self._toast_win.destroy()
+                except Exception:
+                    pass
+                self._toast_win = None
+            tw = tk.Toplevel(self.root)
+            tw.overrideredirect(True)
+            tw.attributes("-topmost", True)
+            tw.configure(bg=accent)
+            tk.Label(tw, text=msg, bg=self.BG, fg=accent, font=("Segoe UI", 9, "bold"), padx=10, pady=4).pack(padx=1, pady=1)
+            tw.update_idletasks()
+            x = self.root.winfo_x()
+            y = self.root.winfo_y() + self.root.winfo_height() + 4
+            vx0, vy0, vx1, vy1 = _virtual_screen_bounds()
+            x = max(vx0 + 4, min(vx1 - tw.winfo_width() - 4, x))
+            y = max(vy0 + 4, min(vy1 - tw.winfo_height() - 4, y))
+            tw.geometry(f"+{x}+{y}")
+            self._toast_win = tw
+
+            def _hide():
+                self._toast_after_id = None
+                if self._toast_win is not None:
+                    try:
+                        self._toast_win.destroy()
+                    except Exception:
+                        pass
+                    self._toast_win = None
+
+            self._toast_after_id = self.root.after(duration_ms, _hide)
+        except Exception:
+            pass
+
+    def _open_server_menu(self, _event=None):
+        if self._server_btn_idx is None:
+            return
+        item = self._btn_items[self._server_btn_idx]
+        menu = tk.Menu(
+            self.root, tearoff=0, bg=self.BG, fg=self.FG,
+            activebackground=self.BTN_HOVER, activeforeground=self.GREEN,
+            bd=1, relief="solid", font=("Segoe UI", 9),
+        )
+        if item.get("launch"):
+            menu.add_command(label=f"開啟 {item['label']} 控制台", command=lambda: self._on_btn_click(self._server_btn_idx))
+        if item.get("stop_cmd"):
+            menu.add_command(label=f"卸載 {item['label']} 模型（清顯存）", command=lambda: (threading.Thread(target=_run_stop, args=(item["stop_cmd"],), daemon=True).start(), self.root.after(1500, self.refresh_now)))
+        menu.add_separator()
+        menu.add_command(label="立即刷新狀態", command=self.refresh_now)
+        try:
+            x = self.server_led.winfo_rootx()
+            y = self.server_led.winfo_rooty() + self.server_led.winfo_height() + 2
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _probe_server_state(self):
+        if self._server_btn_idx is None:
+            return "unloaded", ""
+        port = self._btn_items[self._server_btn_idx].get("port") or 8080
+        if not _port_open(port):
+            return "unloaded", ""
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=0.6) as resp:
+                if resp.status == 200:
+                    data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    items = data.get("data") if isinstance(data, dict) else None
+                    if isinstance(items, list) and items and items[0].get("id"):
+                        return "loaded", str(items[0]["id"])
+            return "loading", ""
+        except Exception:
+            return "loading", ""
+
+    def _apply_status(self, states, used_gb, total_gb, srv_state="unloaded", srv_model=""):
+        if not self._alive:
+            return
+        for idx, (item, is_on) in enumerate(zip(self._btn_items, states)):
             item["active"] = is_on
+            if idx == self._voice_btn_idx and self._voice_resetting:
+                continue
             if item["port"]:
                 item["widget"].configure(
                     text=("● " if is_on else "○ ") + item["label"],
                     fg=self.GREEN if is_on else self.FG,
                 )
+        if self.reset_btn and not self._voice_resetting:
+            self.reset_btn.configure(fg=self.FG)
         if self.vram_lbl is not None:
             if used_gb is not None and total_gb is not None:
                 ratio = used_gb / max(0.1, total_gb)
@@ -500,13 +684,29 @@ class QuickBar:
                 self.vram_lbl.configure(text=f"VRAM {used_gb:.1f}/{total_gb:.0f}G", fg=color)
             else:
                 self.vram_lbl.configure(text="VRAM N/A", fg=self.MUTED)
+        if self.server_led is not None:
+            prev = self._prev_server_state
+            vram_str = f"VRAM {used_gb:.1f}/{total_gb:.0f}G" if (used_gb is not None and total_gb is not None) else ""
+            if srv_state == "unloaded":
+                self.server_led.configure(text="● 已卸載 ▾", fg=self.RED)
+                if prev in ("loaded", "loading"):
+                    self._show_toast(f"模型已卸載（{vram_str}）" if vram_str else "模型已卸載", accent=self.RED, duration_ms=3400)
+            elif srv_state == "loading":
+                self.server_led.configure(text="● 載入中 ▾", fg=self.AMBER)
+            else:
+                self.server_led.configure(text="● 已載入 ▾", fg=self.GREEN)
+                if prev in ("unloaded", "loading"):
+                    m_tag = f"{srv_model}｜" if srv_model else ""
+                    self._show_toast(f"載入完成（{m_tag}{vram_str}）", accent=self.GREEN, duration_ms=2800)
+            self._prev_server_state = srv_state
 
     def refresh_now(self):
         def task():
             states = [_port_open(it["port"]) for it in self._btn_items]
             u, t = _query_vram() if self.show_vram else (None, None)
+            ss, sm = self._probe_server_state()
             try:
-                self.root.after(0, lambda: self._apply_status(states, u, t))
+                self.root.after(0, lambda: self._apply_status(states, u, t, ss, sm))
             except Exception:
                 pass
 
@@ -516,6 +716,7 @@ class QuickBar:
         while self._alive:
             states = [_port_open(it["port"]) for it in self._btn_items]
             u, t = _query_vram() if self.show_vram else (None, None)
+            ss, sm = self._probe_server_state()
             pids = _get_process_pids(self.target_process)
             if pids:
                 self._target_seen = True
@@ -536,7 +737,7 @@ class QuickBar:
                                 pass
                             break
             try:
-                self.root.after(0, lambda st=states, ug=u, tg=t: self._apply_status(st, ug, tg))
+                self.root.after(0, lambda st=states, ug=u, tg=t, s_st=ss, s_m=sm: self._apply_status(st, ug, tg, s_st, s_m))
             except Exception:
                 break
             time.sleep(self.poll_sec)

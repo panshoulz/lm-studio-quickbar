@@ -6,6 +6,7 @@ import os
 import queue
 import re
 import shutil
+import socket
 import subprocess
 import threading
 import time
@@ -90,13 +91,17 @@ REF_WAV = _FIRST_REF_CFG["wav"]
 REF_TEXT = _FIRST_REF_CFG["text"]
 
 MIN_SEG_LEN = 8
-INTER_SENT_PAUSE_MS = 60
+INTER_SENT_PAUSE_MS = 180
 INTER_SENT_SILENCE_BYTES = bytes(int(SAMPLE_RATE * INTER_SENT_PAUSE_MS / 1000) * 2)
 
 DEFAULT_GPT = ""
 DEFAULT_SOVITS = ""
 
 PARAMS_FILE = os.path.join(APP_DIR, "tts_params.txt")
+REPLAY_TRIGGER_FILE = os.path.join(APP_DIR, ".replay_trigger")
+STOP_TRIGGER_FILE = os.path.join(APP_DIR, ".stop_trigger")
+_trigger_replay_fn = None
+_stop_event = threading.Event()
 
 REC_ROOT = os.path.join(APP_DIR, "voice_history")
 REC_HISTORY_DIR = os.path.join(REC_ROOT, "auto")
@@ -174,6 +179,13 @@ _RE_FLOAT = re.compile(r"(\d+)\.(\d+)")
 _RE_INT = re.compile(r"\d+")
 _RE_WS = re.compile(r"\s+")
 _RE_THINK = re.compile(r"<think>.*?</think>", flags=re.S)
+_RE_CODE_BLOCK = re.compile(r"```.*?```", flags=re.S)
+_RE_TOOL_LINE = re.compile(r"(?m)^\s*(?:>\s*)?[*_`~\s]*/[a-zA-Z0-9_\-]+[^\n]*$")
+_RE_HR_LINE = re.compile(r"(?m)^\s*[-*_]{3,}\s*$")
+_RE_MD_HEADING = re.compile(r"(?m)^\s*#{1,6}\s*")
+_RE_MD_QUOTE = re.compile(r"(?m)^\s*>\s*")
+_RE_MD_INLINE = re.compile(r"[`*_]+")
+_RE_BOX_DRAW = re.compile(r"[├└│─┌┐┘┤┬┴┼]+")
 _RE_SENT_END = re.compile(r"[。！？!?]")
 _RE_SENT_SPLIT = re.compile(r"(?<=[。！？!?])")
 _RE_CLAUSE_END = re.compile(r"[，、；：,;:]")
@@ -214,8 +226,21 @@ def _num_cn(n):
     return "".join(_CN_DIG_F[int(c)] for c in str(n))
 
 
+def _strip_non_speech(text):
+    """Remove code/terminal blocks, /tool command lines, and Markdown noise while keeping natural speech."""
+    t = _RE_THINK.sub("", str(text or ""))
+    t = _RE_CODE_BLOCK.sub("\n", t)
+    t = _RE_TOOL_LINE.sub("", t)
+    t = _RE_HR_LINE.sub("", t)
+    t = _RE_MD_HEADING.sub("", t)
+    t = _RE_MD_QUOTE.sub("", t)
+    t = _RE_BOX_DRAW.sub("", t)
+    t = _RE_MD_INLINE.sub("", t)
+    return t.strip()
+
+
 def _clean_zh_tts(text):
-    text = str(text).translate(_F2H)
+    text = _strip_non_speech(text).translate(_F2H)
     text = _RE_RANGE.sub("到", text)
     text = _RE_TILDE.sub("，", text)
     text = _RE_BULLET.sub("", text)
@@ -429,9 +454,82 @@ def _build_payload(text, streaming_mode):
         "text_split_method": "cut0",
     }
     if is_stream:
-        payload["min_chunk_length"] = int(state.get("min_chunk_length", 12))
-        payload["overlap_length"] = 2
+        payload["min_chunk_length"] = int(state.get("min_chunk_length", 16))
+        payload["overlap_length"] = 4
     return json.dumps(payload).encode("utf-8")
+
+
+def _enable_nodelay(sock):
+    if sock is not None:
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+
+
+class _StreamSilenceTrimmer:
+    """Real-time frame-level silence trimmer for PCM16 mono streams."""
+
+    def __init__(self, sr=SAMPLE_RATE, thresh=300, max_sil_ms=280, frame_ms=10):
+        self.sr = sr
+        self.thresh = thresh
+        self.frame_samples = max(1, int(sr * frame_ms / 1000))
+        self.frame_bytes = self.frame_samples * 2
+        self.max_sil_frames = max(1, int(round(max_sil_ms / frame_ms)))
+        self.rem = b""
+        self.started = False
+        self.preroll = b""
+        self.sil_run = 0
+        self.cut_active = False
+
+    def feed(self, pcm_bytes):
+        if not pcm_bytes:
+            return b""
+        buf = self.rem + pcm_bytes
+        n_frames = len(buf) // self.frame_bytes
+        if n_frames == 0:
+            self.rem = buf
+            return b""
+        used = n_frames * self.frame_bytes
+        self.rem = buf[used:]
+        arr = np.frombuffer(buf[:used], dtype=np.int16).reshape(n_frames, self.frame_samples)
+        peaks = np.max(np.abs(arr.astype(np.int32)), axis=1)
+        out = []
+        for i in range(n_frames):
+            fb = arr[i].tobytes()
+            is_loud = int(peaks[i]) >= self.thresh
+            if not self.started:
+                if is_loud:
+                    self.started = True
+                    if self.preroll:
+                        out.append(self.preroll)
+                        self.preroll = b""
+                    out.append(fb)
+                    self.sil_run = 0
+                else:
+                    self.preroll = fb
+            else:
+                if is_loud:
+                    if self.cut_active:
+                        fb = _apply_fade_in_pcm16(fb, self.sr, ms=3)
+                        self.cut_active = False
+                    out.append(fb)
+                    self.sil_run = 0
+                else:
+                    self.sil_run += 1
+                    if self.sil_run <= self.max_sil_frames:
+                        out.append(fb)
+                    else:
+                        self.cut_active = True
+        return b"".join(out)
+
+    def flush(self):
+        rem = self.rem
+        self.rem = b""
+        if not self.started or not rem or self.sil_run >= self.max_sil_frames:
+            return b""
+        even = (len(rem) // 2) * 2
+        return rem[:even]
 
 
 def _prepare_tts_text(text):
@@ -458,6 +556,8 @@ def synth_non_stream(text):
             try:
                 if _http_conn is None:
                     _http_conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=30)
+                    _http_conn.connect()
+                    _enable_nodelay(_http_conn.sock)
                 _http_conn.request(
                     "POST",
                     TTS_PATH,
@@ -489,12 +589,15 @@ def synth_stream_to_player(text, mode, play=True, pcm_sink=None, sid=None):
     fade_buf = b""
     fade_bytes = int(SAMPLE_RATE * 0.004) * 2  # 4 ms int16 mono (256 bytes)
     first_chunk = True
+    trimmer = _StreamSilenceTrimmer(sr=SAMPLE_RATE, thresh=300, max_sil_ms=280, frame_ms=10)
 
     with _http_lock:
         for attempt in range(2):
             try:
                 if _http_conn is None:
                     _http_conn = http.client.HTTPConnection(API_HOST, API_PORT, timeout=30)
+                    _http_conn.connect()
+                    _enable_nodelay(_http_conn.sock)
                 _http_conn.request(
                     "POST",
                     TTS_PATH,
@@ -507,15 +610,24 @@ def synth_stream_to_player(text, mode, play=True, pcm_sink=None, sid=None):
                     raise RuntimeError(f"HTTP {resp.status}: {err_body[:80]!r}")
 
                 while True:
-                    chunk = resp.read(8192)
+                    if _stop_event.is_set():
+                        _close_http_conn_unlocked()
+                        return False
+                    chunk = resp.read(4096)
                     if not chunk:
                         break
+                    if _stop_event.is_set():
+                        _close_http_conn_unlocked()
+                        return False
                     if not play and pcm_sink is None:
                         continue
                     buf = tail + chunk
                     even = (len(buf) // 2) * 2
                     tail = buf[even:]
                     pcm = buf[:even]
+                    if not pcm:
+                        continue
+                    pcm = trimmer.feed(pcm)
                     if not pcm:
                         continue
                     if pcm_sink is not None:
@@ -536,6 +648,13 @@ def synth_stream_to_player(text, mode, play=True, pcm_sink=None, sid=None):
                         fade_buf = combined[emit_len:]
                     else:
                         fade_buf = combined
+
+                rem_pcm = trimmer.flush()
+                if rem_pcm:
+                    if pcm_sink is not None:
+                        pcm_sink(rem_pcm)
+                    if play and started:
+                        fade_buf += rem_pcm
 
                 if play and started:
                     if fade_buf:
@@ -631,7 +750,7 @@ def player():
                             samplerate=sr,
                             channels=1,
                             dtype="int16",
-                            blocksize=0,
+                            blocksize=2048,
                         )
                         stream.start()
                         stream_sr = sr
@@ -640,11 +759,12 @@ def player():
                 if stream is not None and data:
                     stream.write(data)
             elif kind == "end":
-                # If no prefetched chunk is waiting and synth queue is idle, close now;
-                # otherwise keep stream warm for seamless next sentence of same reply.
                 if play_q.empty() and synth_q.empty():
                     close_stream()
                     stream_sid = None
+            elif kind == "close":
+                close_stream()
+                stream_sid = None
             elif kind == "wav":
                 close_stream()
                 stream_sid = None
@@ -655,6 +775,9 @@ def player():
             stream_sid = None
 
 
+_latest_reply_cache = {"sig": None, "result": (None, "")}
+
+
 def latest_reply():
     if not os.path.isdir(CONV_DIR):
         return None, ""
@@ -663,27 +786,43 @@ def latest_reply():
         return None, ""
     try:
         f = max(files, key=os.path.getmtime)
+        st = os.stat(f)
+        sig = (f, st.st_mtime_ns, st.st_size)
+        if _latest_reply_cache["sig"] == sig:
+            return _latest_reply_cache["result"]
         with open(f, "r", encoding="utf-8") as fp:
             data = json.load(fp)
     except Exception:
         return None, ""
     msgs = data.get("messages", [])
     if not msgs:
-        return None, ""
+        res = (None, "")
+        _latest_reply_cache["sig"] = sig
+        _latest_reply_cache["result"] = res
+        return res
     vers = msgs[-1].get("versions", [])
     if not vers:
-        return None, ""
+        res = (None, "")
+        _latest_reply_cache["sig"] = sig
+        _latest_reply_cache["result"] = res
+        return res
     v = vers[-1]
     if v.get("role") != "assistant":
-        return None, ""
+        res = (None, "")
+        _latest_reply_cache["sig"] = sig
+        _latest_reply_cache["result"] = res
+        return res
     parts = []
     for s in v.get("steps", []):
         if s.get("type") == "contentBlock" and s.get("style", {}).get("type") != "thinking":
             for c in s.get("content", []):
                 if c.get("type") == "text" and not c.get("isStructural"):
                     parts.append(c.get("text", ""))
-    txt = _RE_THINK.sub("", "".join(parts))
-    return (f, len(msgs)), txt
+    txt = _strip_non_speech("".join(parts))
+    res = ((f, len(msgs)), txt)
+    _latest_reply_cache["sig"] = sig
+    _latest_reply_cache["result"] = res
+    return res
 
 
 def _merge_short_segments(segs, min_len=MIN_SEG_LEN):
@@ -1027,9 +1166,31 @@ def clear_auto_history():
 
 def _enqueue_segment(seg, sid=None):
     try:
+        _stop_event.clear()
         synth_q.put({"text": seg, "sid": sid})
     except Exception as e:
         set_status("TTS 錯誤：" + str(e)[:28])
+
+
+def _stop_playback_now():
+    """Immediately abort active TTS synthesis and stop audio output without shutting down server."""
+    _stop_event.set()
+    for q in (synth_q, play_q):
+        while True:
+            try:
+                q.get_nowait()
+            except queue.Empty:
+                break
+    try:
+        play_q.put_nowait(("close", None))
+    except Exception:
+        pass
+    if sd is not None:
+        try:
+            sd.stop()
+        except Exception:
+            pass
+    set_status("已停止朗讀")
 
 
 def set_status(msg):
@@ -1110,6 +1271,22 @@ def watcher():
 
     while True:
         time.sleep(POLL_INTERVAL)
+        if os.path.isfile(STOP_TRIGGER_FILE):
+            try:
+                os.remove(STOP_TRIGGER_FILE)
+            except Exception:
+                pass
+            _stop_playback_now()
+        if os.path.isfile(REPLAY_TRIGGER_FILE):
+            try:
+                os.remove(REPLAY_TRIGGER_FILE)
+            except Exception:
+                pass
+            if _trigger_replay_fn is not None:
+                try:
+                    root.after(0, _trigger_replay_fn)
+                except Exception:
+                    pass
         key, txt = latest_reply()
         if not key:
             continue
@@ -1645,6 +1822,9 @@ def _build_ui():
                 set_status("TTS 錯誤：" + str(e)[:28])
 
         threading.Thread(target=task, daemon=True).start()
+
+    global _trigger_replay_fn
+    _trigger_replay_fn = replay_latest
 
     def _rescan_weights(select_gpt=None, select_sovits=None):
         global gpt_map, sovits_map
