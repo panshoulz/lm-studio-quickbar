@@ -1,13 +1,17 @@
 import ctypes
 from ctypes import wintypes
+import glob
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+import urllib.parse
 import urllib.request
 
 # Enable DPI awareness so Win32 GetWindowRect matches Tkinter geometry 1:1 on 2K/4K scaling.
@@ -24,6 +28,21 @@ CONFIG_FILE = os.path.join(APP_DIR, "config.json")
 EXAMPLE_CONFIG_FILE = os.path.join(APP_DIR, "config.example.json")
 POS_FILE = os.path.join(APP_DIR, "quick_bar_pos.json")
 CREATE_NO_WINDOW = 0x08000000
+
+TTS_STREAM_OPTIONS = [
+    (2, "模式 2：平衡串流（推薦）"),
+    (3, "模式 3：極速串流（最快出聲）"),
+    (0, "關閉串流（原版整句）"),
+]
+
+TTS_LANG_OPTIONS = [
+    ("zh", "中文 (zh)"),
+    ("ja", "日文 (ja)"),
+    ("en", "英文 (en)"),
+    ("yue", "粵語 (yue)"),
+    ("ko", "韓文 (ko)"),
+    ("auto", "自動偵測 (auto)"),
+]
 
 DEFAULT_CONFIG = {
     "target_process": "LM Studio.exe",
@@ -247,6 +266,7 @@ class QuickBar:
     GREEN = "#4ade80"
     AMBER = "#fbbf24"
     RED = "#f87171"
+    CYAN = "#38bdf8"
 
     def __init__(self, follow=False, config=None):
         self.cfg = config if config is not None else _load_config()
@@ -262,6 +282,8 @@ class QuickBar:
         self._prev_server_state = "init"
         self._toast_win = None
         self._toast_after_id = None
+        self._tts_panel = None
+        self._tts_save_after = None
 
         self.collapsed = False
         self._dragging = False
@@ -312,6 +334,7 @@ class QuickBar:
         self.stop_btn = None
         self.replay_btn = None
         self.reset_btn = None
+        self.tts_menu_btn = None
         self.server_led = None
         for idx, bcfg in enumerate(self.cfg.get("buttons", [])):
             label = str(bcfg.get("label", f"Btn{idx+1}"))
@@ -336,7 +359,21 @@ class QuickBar:
                 self.replay_btn = self._make_btn(self.body, "重讀", self._on_voice_replay, padx=5)
                 self.replay_btn.pack(side="left", padx=(0, 2))
                 self.reset_btn = self._make_btn(self.body, "Reset", self._on_voice_reset, padx=5)
-                self.reset_btn.pack(side="left", padx=(0, 4))
+                self.reset_btn.pack(side="left", padx=(0, 2))
+                self.tts_menu_btn = tk.Label(
+                    self.body,
+                    text="TTS ▾",
+                    bg=self.BTN_BG,
+                    fg=self.CYAN,
+                    font=("Segoe UI", 9, "bold"),
+                    cursor="hand2",
+                    padx=6,
+                    pady=2,
+                )
+                self.tts_menu_btn.pack(side="left", padx=(0, 4))
+                self.tts_menu_btn.bind("<Button-1>", self._open_tts_menu)
+                self.tts_menu_btn.bind("<Enter>", lambda _e: self.tts_menu_btn.configure(bg=self.BTN_HOVER))
+                self.tts_menu_btn.bind("<Leave>", lambda _e: self.tts_menu_btn.configure(bg=self.BTN_BG))
             elif port == 8080 and self._server_btn_idx is None:
                 self._server_btn_idx = idx
                 self.server_led = tk.Label(
@@ -524,6 +561,663 @@ class QuickBar:
             if launch and os.path.isfile(launch):
                 return os.path.dirname(launch)
         return os.path.join(APP_DIR, "auto-tts")
+
+    def _tts_config_path(self):
+        tdir = self._voice_trigger_dir()
+        p = os.path.join(tdir, "tts_config.json")
+        return p if os.path.isfile(p) else os.path.join(tdir, "tts_config.example.json")
+
+    def _load_tts_config(self):
+        p = self._tts_config_path()
+        if os.path.isfile(p):
+            try:
+                with open(p, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if isinstance(data, dict):
+                    return data
+            except Exception:
+                pass
+        return {}
+
+    def _save_tts_ref_preset(self, label, ref_cfg):
+        tdir = self._voice_trigger_dir()
+        dst = os.path.join(tdir, "tts_config.json")
+        data = self._load_tts_config()
+        presets = data.get("ref_presets")
+        if not isinstance(presets, dict):
+            presets = {}
+        presets[label] = ref_cfg
+        data["ref_presets"] = presets
+        os.makedirs(tdir, exist_ok=True)
+        tmp = dst + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        for _ in range(3):
+            try:
+                os.replace(tmp, dst)
+                break
+            except PermissionError:
+                time.sleep(0.02)
+
+    def _load_tts_ref_options(self):
+        data = self._load_tts_config()
+        raw = data.get("ref_presets") or {}
+        opts = []
+        seen = set()
+        for lbl, pcfg in raw.items():
+            if isinstance(pcfg, dict):
+                k = str(pcfg.get("key", lbl))
+                if k not in seen:
+                    opts.append((k, str(lbl)))
+                    seen.add(k)
+        if not opts:
+            opts.append(("default", "Default"))
+        return opts
+
+    def _load_tts_params(self):
+        tdir = self._voice_trigger_dir()
+        pfile = os.path.join(tdir, "tts_params.txt")
+        opts = self._load_tts_ref_options()
+        cfg = {
+            "gpt_model": "",
+            "sovits_model": "",
+            "text_lang": "zh",
+            "prompt_lang": "ja",
+            "top_k": 12,
+            "top_p": 0.85,
+            "temperature": 0.65,
+            "repetition_penalty": 1.45,
+            "speed_factor": 1.0,
+            "streaming_mode": 2,
+            "min_chunk_length": 16,
+            "ref_preset": opts[0][0],
+        }
+        if os.path.isfile(pfile):
+            try:
+                with open(pfile, "r", encoding="utf-8") as f:
+                    for line in f:
+                        line = line.strip()
+                        if not line or line.startswith("#") or "=" not in line:
+                            continue
+                        k, v = line.split("=", 1)
+                        k, v = k.strip(), v.strip()
+                        if k in ("top_k", "streaming_mode", "min_chunk_length"):
+                            cfg[k] = int(round(float(v)))
+                        elif k in ("top_p", "temperature", "repetition_penalty", "speed_factor"):
+                            cfg[k] = round(float(v), 2)
+                        elif k in cfg:
+                            cfg[k] = v
+            except Exception:
+                pass
+        return cfg
+
+    def _save_tts_params(self, cfg):
+        tdir = self._voice_trigger_dir()
+        pfile = os.path.join(tdir, "tts_params.txt")
+        os.makedirs(tdir, exist_ok=True)
+        keys = (
+            "gpt_model", "sovits_model", "text_lang", "prompt_lang",
+            "top_k", "top_p", "temperature", "repetition_penalty",
+            "speed_factor", "streaming_mode", "min_chunk_length", "ref_preset",
+        )
+        tmp = pfile + ".tmp"
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            for k in keys:
+                f.write(f"{k}={cfg[k]}\n")
+        for _ in range(3):
+            try:
+                os.replace(tmp, pfile)
+                break
+            except PermissionError:
+                time.sleep(0.02)
+
+    def _tts_gsv_root(self):
+        return os.path.expandvars(str(self._load_tts_config().get("gsv_root", "")))
+
+    def _scan_tts_models(self, exts):
+        gsv_root = self._tts_gsv_root()
+        found = []
+        if not gsv_root or not os.path.isdir(gsv_root):
+            return found
+        for sub in os.listdir(gsv_root):
+            if "weights" not in sub.lower():
+                continue
+            full = os.path.join(gsv_root, sub)
+            if not os.path.isdir(full):
+                continue
+            for ext in exts:
+                for fp in glob.glob(os.path.join(full, "**", "*" + ext), recursive=True):
+                    found.append(os.path.relpath(fp, gsv_root).replace("\\", "/"))
+        return sorted(set(found))
+
+    def _apply_tts_models_api(self, gpt_rel, sovits_rel):
+        tcfg = self._load_tts_config()
+        gsv_root = os.path.expandvars(str(tcfg.get("gsv_root", "")))
+        host = str(tcfg.get("api_host", "127.0.0.1"))
+        port = int(tcfg.get("api_port", 9880))
+        g_full = gpt_rel if os.path.isabs(gpt_rel) else os.path.join(gsv_root, gpt_rel)
+        s_full = sovits_rel if os.path.isabs(sovits_rel) else os.path.join(gsv_root, sovits_rel)
+        if not gpt_rel or not sovits_rel or not os.path.isfile(g_full) or not os.path.isfile(s_full):
+            return False, "找不到選取的權重檔"
+        try:
+            urllib.request.urlopen(
+                f"http://{host}:{port}/set_gpt_weights?weights_path={urllib.parse.quote(g_full.replace(chr(92), '/'))}",
+                timeout=60,
+            ).read()
+            urllib.request.urlopen(
+                f"http://{host}:{port}/set_sovits_weights?weights_path={urllib.parse.quote(s_full.replace(chr(92), '/'))}",
+                timeout=60,
+            ).read()
+            return True, os.path.basename(g_full)
+        except Exception as e:
+            return False, str(e)[:40]
+
+    def _voice_is_active(self):
+        return self._voice_btn_idx is not None and bool(self._btn_items[self._voice_btn_idx]["active"])
+
+    def _quick_set_tts(self, key, val, toast_msg):
+        cfg = self._load_tts_params()
+        cfg[key] = val
+        try:
+            self._save_tts_params(cfg)
+            self._show_toast(toast_msg, accent=self.CYAN, duration_ms=2200)
+        except Exception as e:
+            self._show_toast(f"寫入失敗：{str(e)[:28]}", accent=self.RED, duration_ms=2600)
+
+    def _apply_current_tts_models(self, gpt_rel=None, sovits_rel=None):
+        cfg = self._load_tts_params()
+        g = gpt_rel if gpt_rel is not None else cfg["gpt_model"]
+        s = sovits_rel if sovits_rel is not None else cfg["sovits_model"]
+        cfg["gpt_model"] = g
+        cfg["sovits_model"] = s
+        try:
+            self._save_tts_params(cfg)
+        except Exception:
+            pass
+        if not self._voice_is_active():
+            self._show_toast("已儲存權重設定（語音未啟動，開啟後自動套用）", accent=self.AMBER, duration_ms=2600)
+            return
+        self._show_toast("正在套用 TTS 模型權重…", accent=self.AMBER, duration_ms=2400)
+
+        def task():
+            ok, info = self._apply_tts_models_api(g, s)
+            if self._alive:
+                if ok:
+                    self.root.after(0, lambda: self._show_toast(f"TTS 模型已套用：{info}", accent=self.GREEN, duration_ms=2600))
+                else:
+                    self.root.after(0, lambda: self._show_toast(f"套用失敗：{info}", accent=self.RED, duration_ms=3200))
+
+        threading.Thread(target=task, daemon=True).start()
+
+    def _open_tts_menu(self, _event=None):
+        cfg = self._load_tts_params()
+        rec_root = os.path.join(self._voice_trigger_dir(), "voice_history")
+        menu_kw = dict(
+            tearoff=0,
+            bg=self.BG,
+            fg=self.FG,
+            activebackground=self.BTN_HOVER,
+            activeforeground=self.CYAN,
+            bd=1,
+            relief="solid",
+            font=("Segoe UI", 9),
+        )
+        menu = tk.Menu(self.root, **menu_kw)
+        panel_open = self._tts_panel is not None and self._tts_panel.winfo_exists()
+        menu.add_command(
+            label="收起 TTS 調音面板" if panel_open else "展開 TTS 調音面板…",
+            command=self._toggle_tts_panel,
+        )
+        menu.add_separator()
+
+        ref_menu = tk.Menu(menu, **menu_kw)
+        cur_ref = cfg.get("ref_preset", "")
+        for rkey, rlbl in self._load_tts_ref_options():
+            mark = "✓ " if rkey == cur_ref else "   "
+            ref_menu.add_command(
+                label=mark + rlbl,
+                command=lambda k=rkey, l=rlbl: self._quick_set_tts("ref_preset", k, f"已切換語氣：{l}"),
+            )
+        menu.add_cascade(label="參考語氣（聲音表情）", menu=ref_menu)
+
+        mode_menu = tk.Menu(menu, **menu_kw)
+        cur_mode = int(cfg.get("streaming_mode", 2))
+        for mval, mlbl in TTS_STREAM_OPTIONS:
+            mark = "✓ " if mval == cur_mode else "   "
+            mode_menu.add_command(
+                label=mark + mlbl,
+                command=lambda m=mval, l=mlbl: self._quick_set_tts("streaming_mode", m, f"已切換模式：{l}"),
+            )
+        menu.add_cascade(label="輸出模式（串流）", menu=mode_menu)
+
+        lang_menu = tk.Menu(menu, **menu_kw)
+        cur_lang = cfg.get("text_lang", "zh")
+        for lval, llbl in TTS_LANG_OPTIONS:
+            mark = "✓ " if lval == cur_lang else "   "
+            lang_menu.add_command(
+                label=mark + llbl,
+                command=lambda lv=lval, ll=llbl: self._quick_set_tts("text_lang", lv, f"已切換語言：{ll}"),
+            )
+        menu.add_cascade(label="朗讀語言", menu=lang_menu)
+
+        menu.add_separator()
+        menu.add_command(label="立即套用目前模型權重", command=self._apply_current_tts_models)
+        menu.add_command(label="匯入權重 (.ckpt / .pth)…", command=self._open_import_weights_dialog)
+        menu.add_command(label="匯入參考語氣 (.wav)…", command=self._open_import_ref_dialog)
+        menu.add_command(
+            label="開啟語音紀錄資料夾",
+            command=lambda: (os.makedirs(rec_root, exist_ok=True), os.startfile(rec_root)),
+        )
+        try:
+            x = self.tts_menu_btn.winfo_rootx()
+            y = self.tts_menu_btn.winfo_rooty() + self.tts_menu_btn.winfo_height() + 2
+            menu.tk_popup(x, y)
+        finally:
+            menu.grab_release()
+
+    def _open_import_weights_dialog(self, on_done=None):
+        tcfg = self._load_tts_config()
+        gsv_root = os.path.expandvars(str(tcfg.get("gsv_root", "")))
+        gpt_sub = str(tcfg.get("gpt_weight_subdir", "GPT_weights_v2ProPlus"))
+        sov_sub = str(tcfg.get("sovits_weight_subdir", "SoVITS_weights_v2ProPlus"))
+        parent = self._tts_panel if (self._tts_panel is not None and self._tts_panel.winfo_exists()) else self.root
+        if not gsv_root or not os.path.isdir(gsv_root):
+            messagebox.showerror("找不到 GPT-SoVITS 目錄", "請先在 auto-tts/tts_config.json 設定正確的 gsv_root 路徑。", parent=parent)
+            return
+
+        dlg = tk.Toplevel(parent)
+        dlg.title("匯入權重（GPT / SoVITS）")
+        dlg.geometry("500x215")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG)
+        dlg.attributes("-topmost", True)
+        dlg.transient(parent)
+        dlg.grab_set()
+
+        gpt_src = tk.StringVar(value="")
+        sov_src = tk.StringVar(value="")
+
+        def pick_gpt():
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="選擇 GPT 權重檔 (.ckpt)",
+                filetypes=[("GPT 權重 (*.ckpt)", "*.ckpt"), ("所有檔案", "*.*")],
+            )
+            if p:
+                gpt_src.set(p)
+
+        def pick_sov():
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="選擇 SoVITS 權重檔 (.pth)",
+                filetypes=[("SoVITS 權重 (*.pth)", "*.pth"), ("所有檔案", "*.*")],
+            )
+            if p:
+                sov_src.set(p)
+
+        def do_import():
+            gp = gpt_src.get().strip()
+            sp = sov_src.get().strip()
+            if not gp and not sp:
+                messagebox.showinfo("提示", "請至少選擇一個 .ckpt 或 .pth 檔案。", parent=dlg)
+                return
+            sel_g = None
+            sel_s = None
+            imported = []
+            try:
+                if gp:
+                    if not gp.lower().endswith(".ckpt") or not os.path.isfile(gp):
+                        messagebox.showerror("格式錯誤", "GPT 權重必須是有效的 .ckpt 檔案。", parent=dlg)
+                        return
+                    dst_dir = os.path.join(gsv_root, gpt_sub)
+                    os.makedirs(dst_dir, exist_ok=True)
+                    dst = os.path.join(dst_dir, os.path.basename(gp))
+                    if os.path.abspath(gp) != os.path.abspath(dst):
+                        shutil.copy2(gp, dst)
+                    sel_g = os.path.relpath(dst, gsv_root).replace("\\", "/")
+                    imported.append(f"GPT: {os.path.basename(dst)}")
+                if sp:
+                    if not sp.lower().endswith(".pth") or not os.path.isfile(sp):
+                        messagebox.showerror("格式錯誤", "SoVITS 權重必須是有效的 .pth 檔案。", parent=dlg)
+                        return
+                    dst_dir = os.path.join(gsv_root, sov_sub)
+                    os.makedirs(dst_dir, exist_ok=True)
+                    dst = os.path.join(dst_dir, os.path.basename(sp))
+                    if os.path.abspath(sp) != os.path.abspath(dst):
+                        shutil.copy2(sp, dst)
+                    sel_s = os.path.relpath(dst, gsv_root).replace("\\", "/")
+                    imported.append(f"SoVITS: {os.path.basename(dst)}")
+                cfg = self._load_tts_params()
+                if sel_g:
+                    cfg["gpt_model"] = sel_g
+                if sel_s:
+                    cfg["sovits_model"] = sel_s
+                self._save_tts_params(cfg)
+                if callable(on_done):
+                    on_done(sel_g, sel_s)
+                self._show_toast("已匯入 " + " / ".join(imported) + "（按套用模型生效）", accent=self.GREEN, duration_ms=3000)
+                dlg.destroy()
+            except Exception as e:
+                messagebox.showerror("匯入失敗", str(e), parent=dlg)
+
+        pad = tk.Frame(dlg, bg=self.BG, padx=12, pady=10)
+        pad.pack(fill="both", expand=True)
+        tk.Label(pad, text="GPT 權重檔 (.ckpt)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        r1 = tk.Frame(pad, bg=self.BG)
+        r1.pack(fill="x", pady=(2, 8))
+        tk.Entry(r1, textvariable=gpt_src, state="readonly", readonlybackground=self.BTN_BG, fg=self.FG, bd=1, relief="solid").pack(side="left", fill="x", expand=True, ipady=2)
+        self._make_btn(r1, "選擇 .ckpt…", pick_gpt, padx=8).pack(side="left", padx=(6, 0))
+
+        tk.Label(pad, text="SoVITS 權重檔 (.pth)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        r2 = tk.Frame(pad, bg=self.BG)
+        r2.pack(fill="x", pady=(2, 12))
+        tk.Entry(r2, textvariable=sov_src, state="readonly", readonlybackground=self.BTN_BG, fg=self.FG, bd=1, relief="solid").pack(side="left", fill="x", expand=True, ipady=2)
+        self._make_btn(r2, "選擇 .pth…", pick_sov, padx=8).pack(side="left", padx=(6, 0))
+
+        r3 = tk.Frame(pad, bg=self.BG)
+        r3.pack(fill="x", pady=(6, 0))
+        b_ok = self._make_btn(r3, "匯入並選取", do_import, padx=10)
+        b_ok.configure(fg=self.GREEN)
+        b_ok.pack(side="left")
+        self._make_btn(r3, "開啟權重目錄", lambda: os.startfile(gsv_root), padx=8).pack(side="left", padx=8)
+        self._make_btn(r3, "取消", dlg.destroy, padx=8).pack(side="right")
+
+    def _open_import_ref_dialog(self, on_done=None):
+        gsv_root = self._tts_gsv_root()
+        ref_dir = os.path.join(gsv_root, "Reference Audio") if gsv_root else os.path.join(self._voice_trigger_dir(), "refs")
+        parent = self._tts_panel if (self._tts_panel is not None and self._tts_panel.winfo_exists()) else self.root
+
+        dlg = tk.Toplevel(parent)
+        dlg.title("匯入參考語氣 (.wav)")
+        dlg.geometry("500x240")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG)
+        dlg.attributes("-topmost", True)
+        dlg.transient(parent)
+        dlg.grab_set()
+
+        wav_var = tk.StringVar(value="")
+        name_var = tk.StringVar(value="")
+        txt_var = tk.StringVar(value="")
+
+        def pick_wav():
+            p = filedialog.askopenfilename(
+                parent=dlg,
+                title="選擇 3-8 秒乾淨參考音訊 (.wav)",
+                filetypes=[("WAV 音訊 (*.wav)", "*.wav"), ("所有檔案", "*.*")],
+            )
+            if p:
+                wav_var.set(p)
+                if not name_var.get().strip():
+                    name_var.set(os.path.splitext(os.path.basename(p))[0][:22])
+
+        def do_import_ref():
+            src = wav_var.get().strip()
+            lbl = name_var.get().strip()
+            rtxt = txt_var.get().strip()
+            if not src or not os.path.isfile(src):
+                messagebox.showerror("錯誤", "請先選擇有效的 .wav 參考音訊檔。", parent=dlg)
+                return
+            if not lbl:
+                lbl = os.path.splitext(os.path.basename(src))[0][:22]
+            try:
+                os.makedirs(ref_dir, exist_ok=True)
+                dst = os.path.join(ref_dir, os.path.basename(src))
+                if os.path.abspath(src) != os.path.abspath(dst):
+                    shutil.copy2(src, dst)
+                key = f"custom_{int(time.time())}"
+                ref_cfg = {"key": key, "wav": dst, "text": rtxt, "aux": []}
+                self._save_tts_ref_preset(lbl, ref_cfg)
+                cfg = self._load_tts_params()
+                cfg["ref_preset"] = key
+                self._save_tts_params(cfg)
+                if callable(on_done):
+                    on_done(key, lbl)
+                self._show_toast(f"已匯入並套用語氣：{lbl}", accent=self.CYAN, duration_ms=2800)
+                dlg.destroy()
+            except Exception as e:
+                messagebox.showerror("匯入失敗", str(e), parent=dlg)
+
+        pad = tk.Frame(dlg, bg=self.BG, padx=12, pady=10)
+        pad.pack(fill="both", expand=True)
+        tk.Label(pad, text="參考音訊檔 (.wav，建議 4-7 秒乾淨人聲)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        r1 = tk.Frame(pad, bg=self.BG)
+        r1.pack(fill="x", pady=(2, 8))
+        tk.Entry(r1, textvariable=wav_var, state="readonly", readonlybackground=self.BTN_BG, fg=self.FG, bd=1, relief="solid").pack(side="left", fill="x", expand=True, ipady=2)
+        self._make_btn(r1, "選擇 .wav…", pick_wav, padx=8).pack(side="left", padx=(6, 0))
+
+        tk.Label(pad, text="語氣名稱（顯示在選單）", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Entry(pad, textvariable=name_var, bg=self.BTN_BG, fg=self.FG, insertbackground=self.FG, bd=1, relief="solid").pack(fill="x", pady=(2, 8), ipady=2)
+
+        tk.Label(pad, text="參考音訊對應台詞（準確台詞可大幅減少誤讀）", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 9)).pack(anchor="w")
+        tk.Entry(pad, textvariable=txt_var, bg=self.BTN_BG, fg=self.FG, insertbackground=self.FG, bd=1, relief="solid").pack(fill="x", pady=(2, 10), ipady=2)
+
+        r_btn = tk.Frame(pad, bg=self.BG)
+        r_btn.pack(fill="x")
+        b_ok = self._make_btn(r_btn, "匯入並套用", do_import_ref, padx=10)
+        b_ok.configure(fg=self.GREEN)
+        b_ok.pack(side="left")
+        self._make_btn(r_btn, "開啟參考目錄", lambda: (os.makedirs(ref_dir, exist_ok=True), os.startfile(ref_dir)), padx=8).pack(side="left", padx=8)
+        self._make_btn(r_btn, "取消", dlg.destroy, padx=8).pack(side="right")
+
+    def _close_tts_panel(self):
+        if self._tts_save_after is not None:
+            try:
+                self.root.after_cancel(self._tts_save_after)
+            except Exception:
+                pass
+            self._tts_save_after = None
+        if self._tts_panel is not None:
+            try:
+                self._tts_panel.destroy()
+            except Exception:
+                pass
+            self._tts_panel = None
+
+    def _toggle_tts_panel(self):
+        if self._tts_panel is not None and self._tts_panel.winfo_exists():
+            self._close_tts_panel()
+            return
+
+        cfg = self._load_tts_params()
+        ref_opts = self._load_tts_ref_options()
+        ref_key2lbl = {k: l for k, l in ref_opts}
+        ref_lbl2key = {l: k for k, l in ref_opts}
+        stream_val2lbl = {v: l for v, l in TTS_STREAM_OPTIONS}
+        stream_lbl2val = {l: v for v, l in TTS_STREAM_OPTIONS}
+        lang_val2lbl = {v: l for v, l in TTS_LANG_OPTIONS}
+        lang_lbl2val = {l: v for v, l in TTS_LANG_OPTIONS}
+        gpt_list = self._scan_tts_models([".ckpt"])
+        sovits_list = self._scan_tts_models([".pth"])
+        rec_root = os.path.join(self._voice_trigger_dir(), "voice_history")
+
+        pw = tk.Toplevel(self.root)
+        pw.overrideredirect(True)
+        pw.attributes("-topmost", True)
+        pw.configure(bg=self.BORDER)
+        self._tts_panel = pw
+
+        style = ttk.Style(pw)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure(
+            "QB.TCombobox",
+            fieldbackground=self.BTN_BG,
+            background=self.BTN_BG,
+            foreground=self.FG,
+            selectbackground=self.BTN_BG,
+            selectforeground=self.FG,
+            arrowcolor=self.FG,
+            bordercolor=self.BORDER,
+            darkcolor=self.BORDER,
+            lightcolor=self.BORDER,
+        )
+        style.map(
+            "QB.TCombobox",
+            fieldbackground=[("readonly", self.BTN_BG), ("active", self.BTN_HOVER), ("disabled", self.BG)],
+            foreground=[("readonly", self.FG), ("active", self.CYAN), ("disabled", self.MUTED)],
+            selectbackground=[("readonly", self.BTN_BG), ("focus", self.BTN_BG)],
+            selectforeground=[("readonly", self.FG), ("focus", self.FG)],
+            background=[("readonly", self.BTN_BG), ("active", self.BTN_HOVER)],
+        )
+        pw.option_add("*TCombobox*Listbox.background", self.BTN_BG)
+        pw.option_add("*TCombobox*Listbox.foreground", self.FG)
+        pw.option_add("*TCombobox*Listbox.selectBackground", self.BTN_HOVER)
+        pw.option_add("*TCombobox*Listbox.selectForeground", self.CYAN)
+
+        box = tk.Frame(pw, bg=self.BG, padx=10, pady=8)
+        box.pack(padx=1, pady=1, fill="both", expand=True)
+
+        hdr = tk.Frame(box, bg=self.BG)
+        hdr.pack(fill="x", pady=(0, 6))
+        tk.Label(hdr, text="TTS 快捷調音面板", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 10, "bold")).pack(side="left")
+        self._make_btn(hdr, "收起 ×", self._close_tts_panel, padx=6).pack(side="right")
+
+        def _schedule_save():
+            if self._tts_save_after is not None:
+                try:
+                    self.root.after_cancel(self._tts_save_after)
+                except Exception:
+                    pass
+            self._tts_save_after = self.root.after(120, lambda: self._save_tts_params(cfg))
+
+        tk.Label(box, text="GPT 權重 (.ckpt)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        gpt_var = tk.StringVar(value=cfg["gpt_model"] if cfg["gpt_model"] in gpt_list else (gpt_list[0] if gpt_list else cfg["gpt_model"]))
+        cb_gpt = ttk.Combobox(box, textvariable=gpt_var, values=gpt_list, state="readonly", width=52, style="QB.TCombobox")
+        cb_gpt.pack(fill="x", pady=(1, 4))
+
+        tk.Label(box, text="SoVITS 權重 (.pth)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        sov_var = tk.StringVar(value=cfg["sovits_model"] if cfg["sovits_model"] in sovits_list else (sovits_list[0] if sovits_list else cfg["sovits_model"]))
+        cb_sov = ttk.Combobox(box, textvariable=sov_var, values=sovits_list, state="readonly", width=52, style="QB.TCombobox")
+        cb_sov.pack(fill="x", pady=(1, 6))
+
+        tk.Label(box, text="參考語氣（聲音表情）", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        ref_var = tk.StringVar(value=ref_key2lbl.get(cfg.get("ref_preset"), ref_opts[0][1] if ref_opts else ""))
+        cb_ref = ttk.Combobox(box, textvariable=ref_var, values=[l for _, l in ref_opts], state="readonly", width=52, style="QB.TCombobox")
+        cb_ref.pack(fill="x", pady=(1, 5))
+
+        def _on_ref_sel(_e=None):
+            cfg["ref_preset"] = ref_lbl2key.get(ref_var.get(), cfg["ref_preset"])
+            self._save_tts_params(cfg)
+            self._show_toast(f"已切換語氣：{ref_var.get()[:18]}", accent=self.CYAN, duration_ms=1800)
+
+        cb_ref.bind("<<ComboboxSelected>>", _on_ref_sel)
+
+        row_ml = tk.Frame(box, bg=self.BG)
+        row_ml.pack(fill="x", pady=(0, 6))
+        c1 = tk.Frame(row_ml, bg=self.BG)
+        c1.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        tk.Label(c1, text="輸出模式", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        str_var = tk.StringVar(value=stream_val2lbl.get(int(cfg.get("streaming_mode", 2)), TTS_STREAM_OPTIONS[0][1]))
+        cb_str = ttk.Combobox(c1, textvariable=str_var, values=[l for _, l in TTS_STREAM_OPTIONS], state="readonly", width=22, style="QB.TCombobox")
+        cb_str.pack(fill="x", pady=1)
+
+        def _on_str_sel(_e=None):
+            cfg["streaming_mode"] = stream_lbl2val.get(str_var.get(), 2)
+            self._save_tts_params(cfg)
+
+        cb_str.bind("<<ComboboxSelected>>", _on_str_sel)
+
+        c2 = tk.Frame(row_ml, bg=self.BG)
+        c2.pack(side="left", fill="x", expand=True)
+        tk.Label(c2, text="朗讀語言", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        lng_var = tk.StringVar(value=lang_val2lbl.get(cfg.get("text_lang", "zh"), TTS_LANG_OPTIONS[0][1]))
+        cb_lng = ttk.Combobox(c2, textvariable=lng_var, values=[l for _, l in TTS_LANG_OPTIONS], state="readonly", width=16, style="QB.TCombobox")
+        cb_lng.pack(fill="x", pady=1)
+
+        def _on_lng_sel(_e=None):
+            cfg["text_lang"] = lang_lbl2val.get(lng_var.get(), "zh")
+            self._save_tts_params(cfg)
+
+        cb_lng.bind("<<ComboboxSelected>>", _on_lng_sel)
+
+        def _add_slider(title, key, lo, hi, step, is_int=False):
+            fr = tk.Frame(box, bg=self.BG)
+            fr.pack(fill="x", pady=2)
+            val_lbl = tk.Label(
+                fr,
+                text=f"{int(cfg[key])}" if is_int else f"{float(cfg[key]):.2f}",
+                bg=self.BG,
+                fg=self.CYAN,
+                font=("Consolas", 9, "bold"),
+                width=5,
+                anchor="e",
+            )
+            tk.Label(fr, text=title, bg=self.BG, fg=self.FG, font=("Consolas", 9), width=19, anchor="w").pack(side="left")
+
+            def _on_move(v):
+                nv = int(round(float(v))) if is_int else round(float(v), 2)
+                cfg[key] = nv
+                val_lbl.configure(text=f"{nv}" if is_int else f"{nv:.2f}")
+                _schedule_save()
+
+            sc = tk.Scale(
+                fr,
+                from_=lo,
+                to=hi,
+                resolution=step,
+                orient="horizontal",
+                showvalue=False,
+                length=190,
+                bg=self.BG,
+                fg=self.FG,
+                troughcolor=self.BTN_BG,
+                activebackground=self.CYAN,
+                highlightthickness=0,
+                bd=0,
+                command=_on_move,
+            )
+            sc.set(cfg[key])
+            sc.pack(side="left", fill="x", expand=True, padx=4)
+            val_lbl.pack(side="right")
+
+        _add_slider("top_k", "top_k", 1, 50, 1, is_int=True)
+        _add_slider("top_p", "top_p", 0.1, 1.0, 0.01)
+        _add_slider("temperature", "temperature", 0.1, 1.5, 0.01)
+        _add_slider("repetition_penalty", "repetition_penalty", 1.0, 2.0, 0.01)
+        _add_slider("speed_factor", "speed_factor", 0.6, 1.5, 0.01)
+
+        def _after_import_weights(sel_g, sel_s):
+            new_gpts = self._scan_tts_models([".ckpt"])
+            new_sovs = self._scan_tts_models([".pth"])
+            cb_gpt.configure(values=new_gpts)
+            cb_sov.configure(values=new_sovs)
+            if sel_g and sel_g in new_gpts:
+                gpt_var.set(sel_g)
+                cfg["gpt_model"] = sel_g
+            if sel_s and sel_s in new_sovs:
+                sov_var.set(sel_s)
+                cfg["sovits_model"] = sel_s
+
+        def _after_import_ref(new_key, new_lbl):
+            nonlocal ref_opts, ref_key2lbl, ref_lbl2key
+            ref_opts = self._load_tts_ref_options()
+            ref_key2lbl = {k: l for k, l in ref_opts}
+            ref_lbl2key = {l: k for k, l in ref_opts}
+            cb_ref.configure(values=[l for _, l in ref_opts])
+            ref_var.set(new_lbl)
+            cfg["ref_preset"] = new_key
+
+        act = tk.Frame(box, bg=self.BG)
+        act.pack(fill="x", pady=(8, 0))
+        b_apply = self._make_btn(act, "套用模型", lambda: self._apply_current_tts_models(gpt_var.get(), sov_var.get()), padx=8)
+        b_apply.configure(fg=self.GREEN)
+        b_apply.pack(side="left", padx=(0, 4))
+        self._make_btn(act, "匯入權重", lambda: self._open_import_weights_dialog(on_done=_after_import_weights), padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "匯入語氣", lambda: self._open_import_ref_dialog(on_done=_after_import_ref), padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "重讀", self._on_voice_replay, padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "停止", self._on_voice_stop, padx=7).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "紀錄", lambda: (os.makedirs(rec_root, exist_ok=True), os.startfile(rec_root)), padx=7).pack(side="right")
+
+        pw.update_idletasks()
+        x = self.tts_menu_btn.winfo_rootx() - 60
+        y = self.tts_menu_btn.winfo_rooty() + self.tts_menu_btn.winfo_height() + 4
+        vx0, vy0, vx1, vy1 = _virtual_screen_bounds()
+        x = max(vx0 + 6, min(vx1 - pw.winfo_width() - 6, x))
+        y = max(vy0 + 6, min(vy1 - pw.winfo_height() - 6, y))
+        pw.geometry(f"+{x}+{y}")
 
     def _on_voice_stop(self):
         if self._voice_btn_idx is None or not self._btn_items[self._voice_btn_idx]["active"]:
@@ -744,6 +1438,7 @@ class QuickBar:
 
     def close(self):
         self._alive = False
+        self._close_tts_panel()
         try:
             self.root.destroy()
         except Exception:

@@ -1,3 +1,4 @@
+import difflib
 import glob
 import http.client
 import io
@@ -7,11 +8,8 @@ import queue
 import re
 import shutil
 import socket
-import subprocess
 import threading
 import time
-import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
 import urllib.parse
 import urllib.request
 import wave
@@ -55,40 +53,41 @@ GPT_WEIGHT_SUBDIR = str(_APP_CFG.get("gpt_weight_subdir", "GPT_weights_v2ProPlus
 SOVITS_WEIGHT_SUBDIR = str(_APP_CFG.get("sovits_weight_subdir", "SoVITS_weights_v2ProPlus"))
 
 REF_DIR = os.path.join(GSV_ROOT, "Reference Audio")
-_raw_presets = _APP_CFG.get("ref_presets") or {}
+def _reload_ref_presets():
+    global REF_PRESETS, REF_KEY_TO_LABEL, _FIRST_REF_CFG, REF_WAV, REF_TEXT
+    cfg_data = _load_app_config()
+    raw = cfg_data.get("ref_presets") or {}
+    loaded = {}
+    for lbl, pcfg in raw.items():
+        if isinstance(pcfg, dict):
+            loaded[lbl] = {
+                "key": str(pcfg.get("key", lbl)),
+                "wav": os.path.expandvars(str(pcfg.get("wav", ""))),
+                "text": str(pcfg.get("text", "")),
+                "aux": [os.path.expandvars(str(a)) for a in (pcfg.get("aux") or [])],
+            }
+    if not loaded:
+        loaded = {
+            "Default": {
+                "key": "default",
+                "wav": os.path.join(REF_DIR, "sample_5s.wav"),
+                "text": "",
+                "aux": [],
+            }
+        }
+    REF_PRESETS = loaded
+    REF_KEY_TO_LABEL = {v["key"]: k for k, v in REF_PRESETS.items()}
+    _FIRST_REF_CFG = next(iter(REF_PRESETS.values()))
+    REF_WAV = _FIRST_REF_CFG["wav"]
+    REF_TEXT = _FIRST_REF_CFG["text"]
+
+
 REF_PRESETS = {}
-for _lbl, _pcfg in _raw_presets.items():
-    if isinstance(_pcfg, dict):
-        REF_PRESETS[_lbl] = {
-            "key": str(_pcfg.get("key", _lbl)),
-            "wav": os.path.expandvars(str(_pcfg.get("wav", ""))),
-            "text": str(_pcfg.get("text", "")),
-            "aux": [os.path.expandvars(str(a)) for a in (_pcfg.get("aux") or [])],
-        }
-if not REF_PRESETS:
-    REF_PRESETS = {
-        "Default": {
-            "key": "default",
-            "wav": os.path.join(REF_DIR, "sample_5s.wav"),
-            "text": "",
-            "aux": [],
-        }
-    }
-REF_KEY_TO_LABEL = {v["key"]: k for k, v in REF_PRESETS.items()}
-
-
-def _save_ref_preset_to_config(label, cfg):
-    data = _load_app_config()
-    presets = data.get("ref_presets")
-    if not isinstance(presets, dict):
-        presets = {}
-    presets[label] = cfg
-    data["ref_presets"] = presets
-    with open(TTS_CONFIG_FILE, "w", encoding="utf-8", newline="\n") as f:
-        json.dump(data, f, ensure_ascii=False, indent=2)
-_FIRST_REF_CFG = next(iter(REF_PRESETS.values()))
-REF_WAV = _FIRST_REF_CFG["wav"]
-REF_TEXT = _FIRST_REF_CFG["text"]
+REF_KEY_TO_LABEL = {}
+_FIRST_REF_CFG = {"key": "default", "wav": "", "text": "", "aux": []}
+REF_WAV = ""
+REF_TEXT = ""
+_reload_ref_presets()
 
 MIN_SEG_LEN = 8
 INTER_SENT_PAUSE_MS = 180
@@ -98,9 +97,10 @@ DEFAULT_GPT = ""
 DEFAULT_SOVITS = ""
 
 PARAMS_FILE = os.path.join(APP_DIR, "tts_params.txt")
+_params_mtime_ns = 0
+_tts_cfg_mtime_ns = 0
 REPLAY_TRIGGER_FILE = os.path.join(APP_DIR, ".replay_trigger")
 STOP_TRIGGER_FILE = os.path.join(APP_DIR, ".stop_trigger")
-_trigger_replay_fn = None
 _stop_event = threading.Event()
 
 REC_ROOT = os.path.join(APP_DIR, "voice_history")
@@ -109,7 +109,7 @@ REC_SAVED_DIR = os.path.join(REC_ROOT, "saved")
 REC_INDEX_FILE = os.path.join(REC_HISTORY_DIR, "index.json")
 MAX_HISTORY = 30
 MAX_REC_BYTES = SAMPLE_RATE * 2 * 120  # 120s mono int16 PCM cap
-REC_FLUSH_IDLE = 2.0
+REC_FLUSH_IDLE = 5.0
 
 LANG_OPTIONS = {
     "中文 (zh)": "zh",
@@ -131,13 +131,13 @@ state = {
     "sovits_model": DEFAULT_SOVITS,
     "text_lang": "zh",
     "prompt_lang": "ja",
-    "top_k": 15,
-    "top_p": 1.0,
-    "temperature": 0.85,
-    "repetition_penalty": 1.35,
+    "top_k": 12,
+    "top_p": 0.85,
+    "temperature": 0.65,
+    "repetition_penalty": 1.45,
     "speed_factor": 1.0,
     "streaming_mode": 2,
-    "min_chunk_length": 12,
+    "min_chunk_length": 16,
     "ref_preset": _FIRST_REF_CFG["key"],
 }
 
@@ -177,18 +177,30 @@ _RE_TB = re.compile(r"(\d+)\s*[Tt][Bb]?")
 _RE_ALPHA_NUM = re.compile(r"(?<=[A-Za-z])(\d+)")
 _RE_FLOAT = re.compile(r"(\d+)\.(\d+)")
 _RE_INT = re.compile(r"\d+")
+_RE_ELLIPSIS = re.compile(r"[…⋯]+|\.{2,}")
+_RE_MULTI_COMMA = re.compile(r"[，,]{2,}")
+_RE_PUNCT_COMBO = re.compile(r"[，,]([。！？!?])")
+_RE_PUNCT_TRAIL = re.compile(r"([。！？!?])[，,]+")
+_RE_LEAD_HESITATE = re.compile(r"^([嗯唔呃額])[，,、]+")
+_RE_MODEL_NUM = re.compile(r"(?<=[A-Za-z])(\s*)(\d{4})(?=\s|$|[A-Za-z])")
+_RE_ZH_WS = re.compile(r"(?<=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])\s+|\s+(?=[\u4e00-\u9fff\u3000-\u303f\uff00-\uffef])")
+_RE_MULTI_SPACE = re.compile(r" {2,}")
 _RE_WS = re.compile(r"\s+")
 _RE_THINK = re.compile(r"<think>.*?</think>", flags=re.S)
+_RE_THINK_UNCLOSED = re.compile(r"<think>.*$", flags=re.S)
 _RE_CODE_BLOCK = re.compile(r"```.*?```", flags=re.S)
+_RE_CODE_UNCLOSED = re.compile(r"```.*$", flags=re.S)
+_RE_DEDUP_STRIP = re.compile(r"[\s，。！？、；：,.!?;:~～…「」『』（）()【】\[\]\"'‘’“”—\-]+")
 _RE_TOOL_LINE = re.compile(r"(?m)^\s*(?:>\s*)?[*_`~\s]*/[a-zA-Z0-9_\-]+[^\n]*$")
 _RE_HR_LINE = re.compile(r"(?m)^\s*[-*_]{3,}\s*$")
 _RE_MD_HEADING = re.compile(r"(?m)^\s*#{1,6}\s*")
 _RE_MD_QUOTE = re.compile(r"(?m)^\s*>\s*")
 _RE_MD_INLINE = re.compile(r"[`*_]+")
 _RE_BOX_DRAW = re.compile(r"[├└│─┌┐┘┤┬┴┼]+")
-_RE_SENT_END = re.compile(r"[。！？!?]")
-_RE_SENT_SPLIT = re.compile(r"(?<=[。！？!?])")
+_RE_SENT_END = re.compile(r"[。！？!?\n]")
+_RE_SENT_SPLIT = re.compile(r"(?<=[。！？!?])|\n+")
 _RE_CLAUSE_END = re.compile(r"[，、；：,;:]")
+MAX_SEG_LEN = 65
 
 FIRST_CLAUSE_MIN_LEN = 10
 POLL_INTERVAL = 0.06
@@ -227,9 +239,11 @@ def _num_cn(n):
 
 
 def _strip_non_speech(text):
-    """Remove code/terminal blocks, /tool command lines, and Markdown noise while keeping natural speech."""
+    """Remove code/terminal blocks (including unclosed streaming tails), /tool command lines, and Markdown noise."""
     t = _RE_THINK.sub("", str(text or ""))
+    t = _RE_THINK_UNCLOSED.sub("", t)
     t = _RE_CODE_BLOCK.sub("\n", t)
+    t = _RE_CODE_UNCLOSED.sub("\n", t)
     t = _RE_TOOL_LINE.sub("", t)
     t = _RE_HR_LINE.sub("", t)
     t = _RE_MD_HEADING.sub("", t)
@@ -239,15 +253,51 @@ def _strip_non_speech(text):
     return t.strip()
 
 
+def _norm_for_dedup(text):
+    return _RE_DEDUP_STRIP.sub("", _strip_non_speech(text)).lower()
+
+
+def _dedup_segments(segs, seen_norm, max_seen=40, sim_thresh=0.75, min_sim_len=7):
+    """Drop exact or near-duplicate rewritten segments within the same reply."""
+    kept = []
+    for seg in segs:
+        s = (seg or "").strip()
+        if not s:
+            continue
+        norm = _norm_for_dedup(s)
+        if not norm:
+            continue
+        is_dup = False
+        for prev in seen_norm:
+            if norm == prev:
+                is_dup = True
+                break
+            if len(norm) >= min_sim_len and len(prev) >= min_sim_len:
+                if difflib.SequenceMatcher(None, norm, prev).ratio() >= sim_thresh:
+                    is_dup = True
+                    break
+        if not is_dup:
+            kept.append(s)
+            seen_norm.append(norm)
+            if len(seen_norm) > max_seen:
+                del seen_norm[:-max_seen]
+    return kept
+
+
 def _clean_zh_tts(text):
     text = _strip_non_speech(text).translate(_F2H)
     text = _RE_RANGE.sub("到", text)
+    text = _RE_ELLIPSIS.sub("，", text)
     text = _RE_TILDE.sub("，", text)
     text = _RE_BULLET.sub("", text)
     text = text.replace("——", "，").replace("—", "，").replace("/", "或")
     text = _RE_PCT.sub(lambda m: "百分之" + m.group(1), text)
     text = _RE_NEG.sub("負", text)
     text = _RE_YEAR.sub(lambda m: "".join(_CN_DIG_F[int(c)] for c in m.group(1)), text)
+    text = _RE_MODEL_NUM.sub(
+        lambda m: m.group(1) + "".join(_CN_DIG_F[int(c)] for c in m.group(2)),
+        text,
+    )
     text = _RE_GB.sub(lambda m: m.group(1) + "擊逼", text)
     text = _RE_G.sub(lambda m: m.group(1) + "擊逼", text)
     text = _RE_TB.sub(lambda m: m.group(1) + "梯", text)
@@ -264,39 +314,52 @@ def _clean_zh_tts(text):
         ),
         text,
     )
-    return _RE_WS.sub("", text).strip()
+    text = _RE_MULTI_COMMA.sub("，", text)
+    text = _RE_PUNCT_COMBO.sub(r"\1", text)
+    text = _RE_PUNCT_TRAIL.sub(r"\1", text)
+    text = _RE_ZH_WS.sub("", text)
+    text = _RE_MULTI_SPACE.sub(" ", text).strip(" \t\r\n，,")
+    text = _RE_LEAD_HESITATE.sub("", text).strip(" \t\r\n，,")
+    return text
 
 
 def load_config():
+    global _params_mtime_ns
     if not os.path.isfile(PARAMS_FILE):
         return
-    with open(PARAMS_FILE, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#") or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip()
-            try:
-                if k in ("top_k", "streaming_mode", "min_chunk_length"):
-                    val = int(round(float(v)))
-                    if k == "streaming_mode" and val not in (0, 2, 3):
-                        val = 2
-                    if k == "min_chunk_length":
-                        val = max(4, min(64, val))
-                    state[k] = val
-                elif k in ("top_p", "temperature", "repetition_penalty", "speed_factor"):
-                    state[k] = round(float(v), 2)
-                elif k in ("text_lang", "prompt_lang", "gpt_model", "sovits_model", "ref_preset"):
-                    if k == "ref_preset" and v not in REF_KEY_TO_LABEL:
-                        continue
-                    state[k] = v
-            except ValueError:
-                pass
+    try:
+        _params_mtime_ns = os.stat(PARAMS_FILE).st_mtime_ns
+        with open(PARAMS_FILE, "r", encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        try:
+            if k in ("top_k", "streaming_mode", "min_chunk_length"):
+                val = int(round(float(v)))
+                if k == "streaming_mode" and val not in (0, 2, 3):
+                    val = 2
+                if k == "min_chunk_length":
+                    val = max(4, min(64, val))
+                state[k] = val
+            elif k in ("top_p", "temperature", "repetition_penalty", "speed_factor"):
+                state[k] = round(float(v), 2)
+            elif k in ("text_lang", "prompt_lang", "gpt_model", "sovits_model", "ref_preset"):
+                if k == "ref_preset" and v not in REF_KEY_TO_LABEL:
+                    continue
+                state[k] = v
+        except ValueError:
+            pass
 
 
 def save_config():
+    global _params_mtime_ns
     os.makedirs(os.path.dirname(os.path.abspath(PARAMS_FILE)), exist_ok=True)
     keys = (
         "gpt_model",
@@ -315,6 +378,31 @@ def save_config():
     with open(PARAMS_FILE, "w", encoding="utf-8", newline="\n") as f:
         for k in keys:
             f.write(f"{k}={state[k]}\n")
+    try:
+        _params_mtime_ns = os.stat(PARAMS_FILE).st_mtime_ns
+    except OSError:
+        pass
+
+
+def _reload_config_if_changed():
+    """Hot-reload tts_config.json (ref presets) and tts_params.txt whenever QuickBar updates them."""
+    global _tts_cfg_mtime_ns
+    if os.path.isfile(TTS_CONFIG_FILE):
+        try:
+            cmt = os.stat(TTS_CONFIG_FILE).st_mtime_ns
+            if cmt != _tts_cfg_mtime_ns:
+                _tts_cfg_mtime_ns = cmt
+                _reload_ref_presets()
+        except OSError:
+            pass
+    if not os.path.isfile(PARAMS_FILE):
+        return
+    try:
+        mt = os.stat(PARAMS_FILE).st_mtime_ns
+    except OSError:
+        return
+    if mt != _params_mtime_ns:
+        load_config()
 
 
 def scan_models(exts):
@@ -455,7 +543,7 @@ def _build_payload(text, streaming_mode):
     }
     if is_stream:
         payload["min_chunk_length"] = int(state.get("min_chunk_length", 16))
-        payload["overlap_length"] = 4
+        payload["overlap_length"] = 2
     return json.dumps(payload).encode("utf-8")
 
 
@@ -468,17 +556,22 @@ def _enable_nodelay(sock):
 
 
 class _StreamSilenceTrimmer:
-    """Real-time frame-level silence trimmer for PCM16 mono streams."""
+    """Real-time frame-level silence trimmer for PCM16 mono streams.
 
-    def __init__(self, sr=SAMPLE_RATE, thresh=300, max_sil_ms=280, frame_ms=10):
+    Drops leading silence (keeping 40ms pre-roll so soft initial consonants are never
+    swallowed) and caps mid/trailing silent gaps at max_sil_ms.
+    """
+
+    def __init__(self, sr=SAMPLE_RATE, thresh=180, max_sil_ms=280, frame_ms=10, preroll_ms=40):
         self.sr = sr
         self.thresh = thresh
         self.frame_samples = max(1, int(sr * frame_ms / 1000))
         self.frame_bytes = self.frame_samples * 2
         self.max_sil_frames = max(1, int(round(max_sil_ms / frame_ms)))
+        self.max_preroll_frames = max(1, int(round(preroll_ms / frame_ms)))
         self.rem = b""
         self.started = False
-        self.preroll = b""
+        self.preroll_frames = []
         self.sil_run = 0
         self.cut_active = False
 
@@ -501,13 +594,15 @@ class _StreamSilenceTrimmer:
             if not self.started:
                 if is_loud:
                     self.started = True
-                    if self.preroll:
-                        out.append(self.preroll)
-                        self.preroll = b""
+                    if self.preroll_frames:
+                        out.extend(self.preroll_frames)
+                        self.preroll_frames.clear()
                     out.append(fb)
                     self.sil_run = 0
                 else:
-                    self.preroll = fb
+                    self.preroll_frames.append(fb)
+                    if len(self.preroll_frames) > self.max_preroll_frames:
+                        self.preroll_frames.pop(0)
             else:
                 if is_loud:
                     if self.cut_active:
@@ -538,7 +633,7 @@ def _prepare_tts_text(text):
         return ""
     if state.get("text_lang", "zh") in ("zh", "yue", "auto"):
         return _clean_zh_tts(t)
-    return _RE_WS.sub(" ", t).strip()
+    return _RE_WS.sub(" ", _strip_non_speech(t)).strip()
 
 
 def synth_non_stream(text):
@@ -589,7 +684,7 @@ def synth_stream_to_player(text, mode, play=True, pcm_sink=None, sid=None):
     fade_buf = b""
     fade_bytes = int(SAMPLE_RATE * 0.004) * 2  # 4 ms int16 mono (256 bytes)
     first_chunk = True
-    trimmer = _StreamSilenceTrimmer(sr=SAMPLE_RATE, thresh=300, max_sil_ms=280, frame_ms=10)
+    trimmer = _StreamSilenceTrimmer(sr=SAMPLE_RATE, thresh=180, max_sil_ms=280, frame_ms=10, preroll_ms=40)
 
     with _http_lock:
         for attempt in range(2):
@@ -806,7 +901,11 @@ def latest_reply():
         _latest_reply_cache["sig"] = sig
         _latest_reply_cache["result"] = res
         return res
-    v = vers[-1]
+    sel_idx = msgs[-1].get("currentlySelected")
+    if isinstance(sel_idx, int) and 0 <= sel_idx < len(vers):
+        v = vers[sel_idx]
+    else:
+        v = vers[-1]
     if v.get("role") != "assistant":
         res = (None, "")
         _latest_reply_cache["sig"] = sig
@@ -817,8 +916,10 @@ def latest_reply():
         if s.get("type") == "contentBlock" and s.get("style", {}).get("type") != "thinking":
             for c in s.get("content", []):
                 if c.get("type") == "text" and not c.get("isStructural"):
-                    parts.append(c.get("text", ""))
-    txt = _strip_non_speech("".join(parts))
+                    t_part = c.get("text", "")
+                    if t_part:
+                        parts.append(t_part)
+    txt = _strip_non_speech("\n".join(parts))
     res = ((f, len(msgs)), txt)
     _latest_reply_cache["sig"] = sig
     _latest_reply_cache["result"] = res
@@ -847,6 +948,31 @@ def _merge_short_segments(segs, min_len=MIN_SEG_LEN):
     return out
 
 
+def _split_overlong_segment(seg, max_len=MAX_SEG_LEN):
+    """Split an overlong punctuation-free segment at commas/spaces so cut0 never swallows text."""
+    s = (seg or "").strip()
+    if len(s) <= max_len:
+        return [s] if s else []
+    out = []
+    while len(s) > max_len:
+        cut = -1
+        for m in _RE_CLAUSE_END.finditer(s, 12, max_len + 1):
+            cut = m.end()
+        if cut < 0:
+            sp = s.rfind(" ", 12, max_len + 1)
+            if sp > 0:
+                cut = sp + 1
+        if cut < 0:
+            cut = max_len
+        head = s[:cut].strip()
+        if head:
+            out.append(head)
+        s = s[cut:].strip()
+    if s:
+        out.append(s)
+    return out
+
+
 def _split_ready_segments(rest, first_clause):
     """Split newly arrived text into ready-to-speak segments and consumed length.
 
@@ -857,7 +983,11 @@ def _split_ready_segments(rest, first_clause):
     if matches:
         end = matches[-1].end()
         chunk = rest[:end]
-        raw_segs = [s.strip() for s in _RE_SENT_SPLIT.split(chunk) if s.strip()]
+        raw_segs = []
+        for piece in _RE_SENT_SPLIT.split(chunk):
+            piece = (piece or "").strip()
+            if piece:
+                raw_segs.extend(_split_overlong_segment(piece))
         # If the whole finished chunk is still too short, wait for the next sentence
         # (idle_ticks flush in watcher will still emit standalone short replies).
         if len("".join(raw_segs)) < MIN_SEG_LEN:
@@ -911,6 +1041,15 @@ def _new_rec_session(source="自動回覆"):
         _rec_order.append(sid)
         _rec_wake.set()
         return sid
+
+
+def _ensure_rec_session(sid, source="自動回覆"):
+    """Return sid if still active in _rec_sessions; otherwise open a fresh session (prevents post-MCP drop)."""
+    if sid is not None:
+        with _rec_lock:
+            if sid in _rec_sessions:
+                return sid
+    return _new_rec_session(source=source)
 
 
 def _rec_append_pcm(sid, pcm_bytes, mode_used=None):
@@ -1068,10 +1207,6 @@ def _commit_rec_session(sess):
                     pass
     _remove_empty_dirs(REC_HISTORY_DIR)
     _save_history_index()
-    try:
-        root.after(0, _refresh_history_ui)
-    except Exception:
-        pass
     return entry
 
 
@@ -1161,7 +1296,6 @@ def clear_auto_history():
                 pass
     _remove_empty_dirs(REC_HISTORY_DIR)
     _save_history_index()
-    _refresh_history_ui()
 
 
 def _enqueue_segment(seg, sid=None):
@@ -1194,26 +1328,41 @@ def _stop_playback_now():
 
 
 def set_status(msg):
-    try:
-        root.after(0, lambda m=msg: status_var.set(m))
-    except Exception:
-        pass
+    pass
+
+
+def _apply_saved_weights_to_api():
+    """Ensure api_v2 has the exact GPT/SoVITS weights configured in tts_params.txt."""
+    g_rel = str(state.get("gpt_model", "") or "").strip()
+    s_rel = str(state.get("sovits_model", "") or "").strip()
+    if g_rel:
+        g_full = g_rel if os.path.isabs(g_rel) else os.path.join(GSV_ROOT, g_rel)
+        if os.path.isfile(g_full):
+            urllib.request.urlopen(
+                f"{BASE_URL}/set_gpt_weights?weights_path={urllib.parse.quote(g_full.replace(chr(92), '/'))}",
+                timeout=60,
+            ).read()
+    if s_rel:
+        s_full = s_rel if os.path.isabs(s_rel) else os.path.join(GSV_ROOT, s_rel)
+        if os.path.isfile(s_full):
+            urllib.request.urlopen(
+                f"{BASE_URL}/set_sovits_weights?weights_path={urllib.parse.quote(s_full.replace(chr(92), '/'))}",
+                timeout=60,
+            ).read()
 
 
 def warmup_worker():
-    """Send one short silent request on startup to warm CUDA kernels & ref cache."""
-    set_status("正在預熱 TTS 引擎...")
+    """Sync configured weights and send one short silent request on startup to warm CUDA kernels."""
     try:
+        reset_http_conn()
+        _apply_saved_weights_to_api()
         mode = int(state.get("streaming_mode", 2))
-        t0 = time.perf_counter()
         if mode in (2, 3):
             synth_stream_to_player("嗯", mode=mode, play=False)
         else:
             synth_non_stream("嗯")
-        dt = time.perf_counter() - t0
-        set_status(f"預熱完成（{dt:.2f}s），監聽 LM Studio 回覆中...")
-    except Exception as e:
-        set_status("監聽中（預熱略過：" + str(e)[:20] + "）")
+    except Exception:
+        pass
 
 
 def synth_worker():
@@ -1268,9 +1417,11 @@ def watcher():
     idle_ticks = 0
     first_clause = True
     cur_sid = None
+    seen_norm = []
 
     while True:
         time.sleep(POLL_INTERVAL)
+        _reload_config_if_changed()
         if os.path.isfile(STOP_TRIGGER_FILE):
             try:
                 os.remove(STOP_TRIGGER_FILE)
@@ -1282,11 +1433,7 @@ def watcher():
                 os.remove(REPLAY_TRIGGER_FILE)
             except Exception:
                 pass
-            if _trigger_replay_fn is not None:
-                try:
-                    root.after(0, _trigger_replay_fn)
-                except Exception:
-                    pass
+            replay_latest()
         key, txt = latest_reply()
         if not key:
             continue
@@ -1297,704 +1444,85 @@ def watcher():
             idle_ticks = 0
             first_clause = True
             cur_sid = None
+            seen_norm = []
         if txt != last_raw:
             last_raw = txt
             idle_ticks = 0
         else:
             idle_ticks += 1
+        # Never reset spoken_len to 0 mid-reply when streaming filters shrink text.
         if len(txt) < spoken_len:
-            spoken_len = 0
-            first_clause = True
-            cur_sid = None
+            spoken_len = len(txt)
         rest = txt[spoken_len:]
         if not rest.strip():
             continue
 
         segs, consumed, emitted = _split_ready_segments(rest, first_clause=first_clause)
         if consumed > 0:
-            if cur_sid is None:
-                cur_sid = _new_rec_session(source="自動回覆")
             spoken_len += consumed
             if emitted:
                 first_clause = False
-            for seg in segs:
-                set_status("朗讀中：" + seg[:18])
-                _enqueue_segment(seg, sid=cur_sid)
+            segs = _dedup_segments(segs, seen_norm)
+            if segs:
+                cur_sid = _ensure_rec_session(cur_sid, source="自動回覆")
+                for seg in segs:
+                    _enqueue_segment(seg, sid=cur_sid)
         elif idle_ticks >= IDLE_FLUSH_TICKS:
-            if cur_sid is None:
-                cur_sid = _new_rec_session(source="自動回覆")
             spoken_len = len(txt)
             seg = rest.strip()
             if seg:
                 first_clause = False
-                set_status("朗讀中：" + seg[:18])
-                _enqueue_segment(seg, sid=cur_sid)
+                segs = _dedup_segments(_split_overlong_segment(seg), seen_norm)
+                if segs:
+                    cur_sid = _ensure_rec_session(cur_sid, source="自動回覆")
+                    for s in segs:
+                        _enqueue_segment(s, sid=cur_sid)
 
 
-def _format_entry_line(entry):
-    p = entry.get("params", {})
-    preview = entry.get("text", "").replace("\n", " ").strip()
-    if len(preview) > 16:
-        preview = preview[:16] + "…"
-    return (
-        f"[{entry.get('time_str', '')}] {entry.get('duration', 0):.1f}s "
-        f"m{p.get('streaming_mode', 2)} k{p.get('top_k', 15)} "
-        f"t{float(p.get('temperature', 0.85)):.2f} | {preview}"
-    )
-
-
-def _refresh_history_ui():
-    if "hist_listbox" not in globals() or hist_listbox is None:
+def replay_latest():
+    """Stop current playback and cleanly replay the latest assistant reply."""
+    _, txt = latest_reply()
+    txt = (txt or "").strip()
+    if not txt:
         return
-    with _history_lock:
-        entries_rev = list(reversed(_history_entries))
-    sel_id = None
-    cur = hist_listbox.curselection()
-    if cur and cur[0] < len(_hist_view_ids):
-        sel_id = _hist_view_ids[cur[0]]
-
-    hist_listbox.delete(0, tk.END)
-    _hist_view_ids.clear()
-    new_sel = None
-    for idx, entry in enumerate(entries_rev):
-        _hist_view_ids.append(entry["id"])
-        hist_listbox.insert(tk.END, _format_entry_line(entry))
-        if sel_id and entry["id"] == sel_id:
-            new_sel = idx
-    hist_title_var.set(f"語音紀錄（{len(entries_rev)} / {MAX_HISTORY}）")
-    if new_sel is not None:
-        hist_listbox.selection_set(new_sel)
-        _on_history_select()
-    elif entries_rev:
-        hist_listbox.selection_set(0)
-        _on_history_select()
-    else:
-        hist_detail_var.set("尚未有自動紀錄。對話開始朗讀後會自動出現在這裡。")
-
-
-def _get_selected_entry():
-    cur = hist_listbox.curselection()
-    if not cur or cur[0] >= len(_hist_view_ids):
-        return None
-    eid = _hist_view_ids[cur[0]]
-    with _history_lock:
-        return next((e for e in _history_entries if e.get("id") == eid), None)
-
-
-def _on_history_select(_event=None):
-    entry = _get_selected_entry()
-    if not entry:
+    _stop_playback_now()
+    raw_segs = []
+    for piece in _RE_SENT_SPLIT.split(txt):
+        piece = (piece or "").strip()
+        if piece:
+            raw_segs.extend(_split_overlong_segment(piece))
+    merged = _merge_short_segments(raw_segs, min_len=MIN_SEG_LEN)
+    segs = _dedup_segments(merged, [])
+    if not segs:
         return
-    p = entry.get("params", {})
-    txt = entry.get("text", "").strip()
-    if len(txt) > 120:
-        txt = txt[:120] + "…"
-    hist_detail_var.set(
-        f"{entry.get('date_str', '')} {entry.get('time_str', '')}（{entry.get('source', '')}，{entry.get('duration', 0):.2f}s）\n"
-        f"m{p.get('streaming_mode', 2)} | k={p.get('top_k')} p={p.get('top_p')} "
-        f"temp={p.get('temperature')} rep={p.get('repetition_penalty')} speed={p.get('speed_factor')}\n"
-        f"台詞：{txt}"
-    )
-
-
-def _preview_play_entry(_event=None):
-    entry = _get_selected_entry()
-    if not entry:
-        status_var.set("請先在右側清單選取一則語音")
-        return
-    wav_path = entry.get("wav_path", "")
-    if not wav_path or not os.path.isfile(wav_path):
-        status_var.set("找不到該則音訊檔")
-        return
-    set_status(f"試聽紀錄：{entry.get('time_str', '')} ({entry.get('duration', 0):.1f}s)")
+    sid = _new_rec_session(source="重新朗讀")
 
     def task():
         try:
-            with open(wav_path, "rb") as f:
-                wav_bytes = f.read()
-            if sd is not None:
-                try:
-                    sd.stop()
-                except Exception:
-                    pass
-            _play_wav_bytes(wav_bytes)
-        except Exception as e:
-            set_status("試聽失敗：" + str(e)[:28])
+            for seg in segs:
+                _enqueue_segment(seg, sid=sid)
+        except Exception:
+            pass
 
     threading.Thread(target=task, daemon=True).start()
 
 
-def _save_selected_entry():
-    entry = _get_selected_entry()
-    if not entry:
-        status_var.set("請先在右側清單選取一則語音")
-        return
-    try:
-        dst_wav, _ = save_entry_permanently(entry)
-        name = os.path.basename(dst_wav)
-        status_var.set(f"已另存：{name}（含同名 .txt）")
-    except Exception as e:
-        status_var.set("另存失敗：" + str(e)[:28])
-
-
-def _reveal_selected_entry():
-    entry = _get_selected_entry()
-    if not entry:
-        status_var.set("請先在右側清單選取一則語音")
-        return
-    wav_path = os.path.normpath(entry.get("wav_path", ""))
-    if os.path.isfile(wav_path):
-        subprocess.Popen(["explorer", f"/select,{wav_path}"])
-    else:
-        os.makedirs(REC_ROOT, exist_ok=True)
-        os.startfile(REC_ROOT)
-
-
-def _open_rec_root():
-    os.makedirs(REC_ROOT, exist_ok=True)
-    os.startfile(REC_ROOT)
-
-
-def _confirm_clear_history():
-    if not _history_entries:
-        status_var.set("自動紀錄已經是空的")
-        return
-    if messagebox.askyesno("清空自動紀錄", "確定清空「自動紀錄」內的最近語音嗎？\n（「已另存」資料夾不會受影響）"):
-        clear_auto_history()
-        status_var.set("已清空自動紀錄（已另存保留不變）")
-
-
-def _toggle_history_panel():
-    global _history_open
-    _history_open = not _history_open
-    if _history_open:
-        hist_frame.pack(side="left", fill="both", expand=True, padx=(0, 10), pady=10)
-        root.geometry("1030x770")
-        hist_toggle_btn.config(text="收起紀錄 ◂")
-        _refresh_history_ui()
-    else:
-        hist_frame.pack_forget()
-        root.geometry("620x770")
-        hist_toggle_btn.config(text="語音紀錄 ▸")
-
-
-def _build_ui():
-    global root, status_var, gpt_var, sovits_var, gpt_map, sovits_map
-    global lang_var, prompt_lang_var, stream_var, ref_var, READY
-    global hist_frame, hist_listbox, hist_title_var, hist_detail_var, hist_toggle_btn, _hist_view_ids
-
+def main():
+    global READY, _tts_cfg_mtime_ns
+    if os.path.isfile(TTS_CONFIG_FILE):
+        try:
+            _tts_cfg_mtime_ns = os.stat(TTS_CONFIG_FILE).st_mtime_ns
+        except OSError:
+            pass
+    _reload_ref_presets()
     load_config()
     _load_history_index()
-    _hist_view_ids = []
-
-    root = tk.Tk()
-    root.title("LM 語音控制台")
-    root.geometry("620x770")
-
-    main_panel = ttk.Frame(root, width=620)
-    main_panel.pack(side="left", fill="both", expand=False)
-    main_panel.pack_propagate(False)
-
-    gpt_files = scan_models([".ckpt"])
-    sovits_files = scan_models([".pth"])
-    gpt_map = {os.path.relpath(p, GSV_ROOT).replace("\\", "/"): p for p in gpt_files}
-    sovits_map = {os.path.relpath(p, GSV_ROOT).replace("\\", "/"): p for p in sovits_files}
-
-    saved_g = state.get("gpt_model", "")
-    init_g = next((k for k in gpt_map if saved_g and saved_g in k), None)
-    if init_g is None:
-        init_g = next((k for k in gpt_map if DEFAULT_GPT in k), next(iter(gpt_map), ""))
-    saved_s = state.get("sovits_model", "")
-    init_s = next((k for k in sovits_map if saved_s and saved_s in k), None)
-    if init_s is None:
-        init_s = next((k for k in sovits_map if DEFAULT_SOVITS in k), next(iter(sovits_map), ""))
-
-    gpt_var = tk.StringVar(value=init_g)
-    sovits_var = tk.StringVar(value=init_s)
-    init_lang = next((k for k, v in LANG_OPTIONS.items() if v == state.get("text_lang")), "中文 (zh)")
-    lang_var = tk.StringVar(value=init_lang)
-    init_plang = next((k for k, v in LANG_OPTIONS.items() if v == state.get("prompt_lang")), "自動偵測 (auto)")
-    prompt_lang_var = tk.StringVar(value=init_plang)
-    init_stream = next(
-        (k for k, v in STREAM_OPTIONS.items() if v == int(state.get("streaming_mode", 2))),
-        "模式 2：平衡串流（推薦）",
-    )
-    stream_var = tk.StringVar(value=init_stream)
-    init_ref = REF_KEY_TO_LABEL.get(state.get("ref_preset", _FIRST_REF_CFG["key"]), next(iter(REF_PRESETS)))
-    ref_var = tk.StringVar(value=init_ref)
-    status_var = tk.StringVar(value="監聽 LM Studio 回覆中...")
-
-    ttk.Label(main_panel, text="GPT 權重 (.ckpt)：").pack(anchor="w", padx=12, pady=(10, 0))
-    gpt_cb = ttk.Combobox(main_panel, textvariable=gpt_var, values=list(gpt_map.keys()), state="readonly", width=84)
-    gpt_cb.pack(padx=12, pady=2)
-
-    ttk.Label(main_panel, text="SoVITS 權重 (.pth)：").pack(anchor="w", padx=12, pady=(6, 0))
-    sovits_cb = ttk.Combobox(main_panel, textvariable=sovits_var, values=list(sovits_map.keys()), state="readonly", width=84)
-    sovits_cb.pack(padx=12, pady=2)
-
-    row_lang = ttk.Frame(main_panel)
-    row_lang.pack(fill="x", padx=12, pady=(6, 0))
-
-    col1 = ttk.Frame(row_lang)
-    col1.pack(side="left", padx=(0, 12))
-    ttk.Label(col1, text="朗讀語言 (text_lang)：").pack(anchor="w")
-    cb_lang = ttk.Combobox(col1, textvariable=lang_var, values=list(LANG_OPTIONS.keys()), state="readonly", width=26)
-    cb_lang.pack(pady=2)
-
-    def on_lang(_event):
-        state["text_lang"] = LANG_OPTIONS.get(lang_var.get(), "zh")
-        save_config()
-        status_var.set(f"已切換朗讀語言：{state['text_lang']}")
-
-    cb_lang.bind("<<ComboboxSelected>>", on_lang)
-
-    col2 = ttk.Frame(row_lang)
-    col2.pack(side="left")
-    ttk.Label(col2, text="參考音訊語言 (prompt_lang)：").pack(anchor="w")
-    cb_plang = ttk.Combobox(
-        col2, textvariable=prompt_lang_var, values=list(LANG_OPTIONS.keys()), state="readonly", width=26
-    )
-    cb_plang.pack(pady=2)
-
-    def on_prompt_lang(_event):
-        state["prompt_lang"] = LANG_OPTIONS.get(prompt_lang_var.get(), "ja")
-        save_config()
-        status_var.set(f"已切換參考語言：{state['prompt_lang']}")
-
-    cb_plang.bind("<<ComboboxSelected>>", on_prompt_lang)
-
-    row_mode = ttk.Frame(main_panel)
-    row_mode.pack(fill="x", padx=12, pady=(6, 0))
-
-    mcol1 = ttk.Frame(row_mode)
-    mcol1.pack(side="left", padx=(0, 12))
-    ttk.Label(mcol1, text="輸出模式（串流 / 原版）：").pack(anchor="w")
-    cb_stream = ttk.Combobox(
-        mcol1, textvariable=stream_var, values=list(STREAM_OPTIONS.keys()), state="readonly", width=26
-    )
-    cb_stream.pack(pady=2)
-
-    def on_stream(_event):
-        mode = STREAM_OPTIONS.get(stream_var.get(), 2)
-        state["streaming_mode"] = mode
-        save_config()
-        label = stream_var.get()
-        status_var.set(f"已切換輸出模式：{label}")
-
-    cb_stream.bind("<<ComboboxSelected>>", on_stream)
-
-    mcol2 = ttk.Frame(row_mode)
-    mcol2.pack(side="left")
-    ttk.Label(mcol2, text="參考語氣（聲音表情）：").pack(anchor="w")
-    ref_row = ttk.Frame(mcol2)
-    ref_row.pack(fill="x", pady=2)
-    cb_ref = ttk.Combobox(
-        ref_row, textvariable=ref_var, values=list(REF_PRESETS.keys()), state="readonly", width=23
-    )
-    cb_ref.pack(side="left")
-
-    def on_ref(_event):
-        lbl = ref_var.get()
-        cfg = REF_PRESETS.get(lbl)
-        if cfg:
-            state["ref_preset"] = cfg["key"]
-            save_config()
-            status_var.set(f"已切換參考語氣：{lbl}")
-
-    cb_ref.bind("<<ComboboxSelected>>", on_ref)
-
-    def open_import_ref():
-        dlg = tk.Toplevel(root)
-        dlg.title("匯入參考音訊 (.wav)")
-        dlg.geometry("520x235")
-        dlg.resizable(False, False)
-        dlg.transient(root)
-        dlg.grab_set()
-
-        wav_var = tk.StringVar(value="")
-        name_var = tk.StringVar(value="")
-        txt_var = tk.StringVar(value="")
-
-        def pick_wav():
-            p = filedialog.askopenfilename(
-                parent=dlg,
-                title="選擇 3-8 秒乾淨參考音訊 (.wav)",
-                filetypes=[("WAV 音訊 (*.wav)", "*.wav"), ("所有檔案", "*.*")],
-            )
-            if p:
-                wav_var.set(p)
-                if not name_var.get().strip():
-                    name_var.set(os.path.splitext(os.path.basename(p))[0][:20])
-
-        def do_import_ref():
-            src = wav_var.get().strip()
-            lbl = name_var.get().strip()
-            rtxt = txt_var.get().strip()
-            if not src or not os.path.isfile(src):
-                messagebox.showerror("錯誤", "請先選擇有效的 .wav 參考音訊檔。", parent=dlg)
-                return
-            if not lbl:
-                lbl = os.path.splitext(os.path.basename(src))[0][:20]
-            try:
-                os.makedirs(REF_DIR, exist_ok=True)
-                dst = os.path.join(REF_DIR, os.path.basename(src))
-                if os.path.abspath(src) != os.path.abspath(dst):
-                    shutil.copy2(src, dst)
-                key = f"custom_{int(time.time())}"
-                cfg = {"key": key, "wav": dst, "text": rtxt, "aux": []}
-                REF_PRESETS[lbl] = cfg
-                REF_KEY_TO_LABEL[key] = lbl
-                _save_ref_preset_to_config(lbl, cfg)
-                cb_ref.configure(values=list(REF_PRESETS.keys()))
-                ref_var.set(lbl)
-                state["ref_preset"] = key
-                save_config()
-                status_var.set(f"已匯入並套用參考語氣：{lbl}")
-                dlg.destroy()
-            except Exception as e:
-                messagebox.showerror("匯入失敗", str(e), parent=dlg)
-
-        pad = ttk.Frame(dlg, padding=12)
-        pad.pack(fill="both", expand=True)
-        ttk.Label(pad, text="① 參考音訊檔 (.wav，建議 4-7 秒乾淨人聲)：").pack(anchor="w")
-        r1 = ttk.Frame(pad)
-        r1.pack(fill="x", pady=(2, 8))
-        ttk.Entry(r1, textvariable=wav_var, state="readonly").pack(side="left", fill="x", expand=True)
-        ttk.Button(r1, text="選擇 .wav…", command=pick_wav, width=11).pack(side="left", padx=(6, 0))
-
-        ttk.Label(pad, text="② 語氣名稱（顯示在下拉選單）：").pack(anchor="w")
-        ttk.Entry(pad, textvariable=name_var).pack(fill="x", pady=(2, 8))
-
-        ttk.Label(pad, text="③ 參考音訊對應台詞（準確台詞可大幅減少亂碼）：").pack(anchor="w")
-        ttk.Entry(pad, textvariable=txt_var).pack(fill="x", pady=(2, 10))
-
-        r_btn = ttk.Frame(pad)
-        r_btn.pack(fill="x")
-        ttk.Button(r_btn, text="匯入並套用", command=do_import_ref).pack(side="left")
-        ttk.Button(r_btn, text="開啟參考目錄", command=lambda: os.startfile(REF_DIR) if os.path.isdir(REF_DIR) else None).pack(side="left", padx=8)
-        ttk.Button(r_btn, text="取消", command=dlg.destroy).pack(side="right")
-
-    ttk.Button(ref_row, text="匯入參考音", command=open_import_ref, width=10).pack(side="left", padx=(6, 0))
-
-    def add_slider(label, desc, key, lo, hi, step, init, is_int=False):
-        fr = ttk.Frame(main_panel)
-        fr.pack(fill="x", padx=12, pady=(6, 0))
-        ttk.Label(fr, text=label).pack(anchor="w")
-        ttk.Label(fr, text=desc, foreground="#666666").pack(anchor="w")
-        row = ttk.Frame(fr)
-        row.pack(fill="x")
-        val_var = tk.StringVar(value=str(int(init)) if is_int else f"{float(init):.2f}")
-
-        def on_move(val):
-            v = int(round(float(val))) if is_int else round(float(val), 2)
-            state[key] = v
-            val_var.set(str(v) if is_int else f"{v:.2f}")
-            if READY:
-                save_config()
-
-        def apply_entry(_event=None):
-            try:
-                v = float(val_var.get().strip())
-            except Exception:
-                v = state[key]
-            v = max(lo, min(hi, v))
-            v = int(round(v)) if is_int else round(v, 2)
-            state[key] = v
-            scale.set(v)
-            val_var.set(str(v) if is_int else f"{v:.2f}")
-            if READY:
-                save_config()
-
-        scale = tk.Scale(
-            row,
-            from_=lo,
-            to=hi,
-            resolution=step,
-            orient="horizontal",
-            showvalue=False,
-            length=500,
-            command=on_move,
-        )
-        scale.set(init)
-        scale.pack(side="left", fill="x", expand=True)
-        ent = ttk.Entry(row, textvariable=val_var, width=8)
-        ent.pack(side="left", padx=(8, 0))
-        ent.bind("<Return>", apply_entry)
-        ent.bind("<FocusOut>", apply_entry)
-
-    add_slider(
-        "top_k",
-        "只從機率最高的前 K 個語音 token 裡挑；越低越穩、越高變化越多",
-        "top_k",
-        1,
-        200,
-        1,
-        state["top_k"],
-        is_int=True,
-    )
-    add_slider(
-        "top_p",
-        "核採樣累積機率門檻；調低可濾掉怪音與雜音，1.00 為不裁切",
-        "top_p",
-        0.01,
-        1.0,
-        0.01,
-        state["top_p"],
-    )
-    add_slider(
-        "temperature",
-        "語氣起伏與隨機度；越低越平穩貼近原聲，越高越活潑但易飄音",
-        "temperature",
-        0.01,
-        2.0,
-        0.01,
-        state["temperature"],
-    )
-    add_slider(
-        "repetition_penalty",
-        "重複懲罰；調高可減少卡字、鬼打牆或拖長音（預設 1.35）",
-        "repetition_penalty",
-        1.0,
-        2.5,
-        0.01,
-        state["repetition_penalty"],
-    )
-    add_slider(
-        "speed_factor",
-        "整體語速倍率；小於 1.00 放慢、大於 1.00 加快",
-        "speed_factor",
-        0.3,
-        2.0,
-        0.01,
-        state["speed_factor"],
-    )
-
-    def apply_models():
-        g_key = gpt_var.get()
-        s_key = sovits_var.get()
-        g_path = gpt_map.get(g_key, "")
-        s_path = sovits_map.get(s_key, "")
-        if not g_path or not s_path:
-            status_var.set("找不到選取的權重檔")
-            return
-        state["gpt_model"] = g_key
-        state["sovits_model"] = s_key
-        save_config()
-        ts = time.strftime("%H:%M:%S")
-        status_var.set(f"[{ts}] 已寫入 tts_params.txt，正在重新套用模型與刷新...")
-
-        def task():
-            try:
-                reset_http_conn()
-                urllib.request.urlopen(
-                    f"{BASE_URL}/set_gpt_weights?weights_path={urllib.parse.quote(g_path)}", timeout=60
-                ).read()
-                urllib.request.urlopen(
-                    f"{BASE_URL}/set_sovits_weights?weights_path={urllib.parse.quote(s_path)}", timeout=60
-                ).read()
-                t2 = time.strftime("%H:%M:%S")
-                set_status(f"[{t2}] 模型已套用完成")
-            except Exception as e:
-                set_status("套用模型失敗：" + str(e)[:28])
-
-        threading.Thread(target=task, daemon=True).start()
-
-    def replay_latest():
-        _, txt = latest_reply()
-        txt = (txt or "").strip()
-        if not txt:
-            ts = time.strftime("%H:%M:%S")
-            status_var.set(f"[{ts}] 找不到上一則模型回覆可重新朗讀")
-            return
-        raw_segs = [s.strip() for s in _RE_SENT_SPLIT.split(txt) if s.strip()]
-        segs = _merge_short_segments(raw_segs, min_len=MIN_SEG_LEN)
-        ts = time.strftime("%H:%M:%S")
-        status_var.set(f"[{ts}] 重新朗讀上一則回覆（合併為 {len(segs)} 句，temp={state['temperature']:.2f}）...")
-        sid = _new_rec_session(source="重新朗讀")
-
-        def task():
-            try:
-                for seg in segs:
-                    _enqueue_segment(seg, sid=sid)
-                t2 = time.strftime("%H:%M:%S")
-                set_status(f"[{t2}] 重新朗讀已送出完成（temp={state['temperature']:.2f}）")
-            except Exception as e:
-                set_status("TTS 錯誤：" + str(e)[:28])
-
-        threading.Thread(target=task, daemon=True).start()
-
-    global _trigger_replay_fn
-    _trigger_replay_fn = replay_latest
-
-    def _rescan_weights(select_gpt=None, select_sovits=None):
-        global gpt_map, sovits_map
-        gpt_files_new = scan_models([".ckpt"])
-        sovits_files_new = scan_models([".pth"])
-        gpt_map = {os.path.relpath(p, GSV_ROOT).replace("\\", "/"): p for p in gpt_files_new}
-        sovits_map = {os.path.relpath(p, GSV_ROOT).replace("\\", "/"): p for p in sovits_files_new}
-        gpt_cb.configure(values=list(gpt_map.keys()))
-        sovits_cb.configure(values=list(sovits_map.keys()))
-        if select_gpt and select_gpt in gpt_map:
-            gpt_var.set(select_gpt)
-        if select_sovits and select_sovits in sovits_map:
-            sovits_var.set(select_sovits)
-
-    def open_import_weights():
-        dlg = tk.Toplevel(root)
-        dlg.title("匯入權重（GPT / SoVITS 分開選擇）")
-        dlg.geometry("540x230")
-        dlg.resizable(False, False)
-        dlg.transient(root)
-        dlg.grab_set()
-
-        gpt_src_var = tk.StringVar(value="")
-        sovits_src_var = tk.StringVar(value="")
-
-        def pick_gpt():
-            p = filedialog.askopenfilename(
-                parent=dlg,
-                title="選擇 GPT 權重檔 (.ckpt)",
-                filetypes=[("GPT 權重 (*.ckpt)", "*.ckpt"), ("所有檔案", "*.*")],
-            )
-            if p:
-                gpt_src_var.set(p)
-
-        def pick_sovits():
-            p = filedialog.askopenfilename(
-                parent=dlg,
-                title="選擇 SoVITS 權重檔 (.pth)",
-                filetypes=[("SoVITS 權重 (*.pth)", "*.pth"), ("所有檔案", "*.*")],
-            )
-            if p:
-                sovits_src_var.set(p)
-
-        def do_import():
-            gp = gpt_src_var.get().strip()
-            sp = sovits_src_var.get().strip()
-            if not gp and not sp:
-                messagebox.showinfo("提示", "請至少選擇一個 .ckpt 或 .pth 檔案。", parent=dlg)
-                return
-            sel_g = None
-            sel_s = None
-            imported = []
-            try:
-                if gp:
-                    if not gp.lower().endswith(".ckpt") or not os.path.isfile(gp):
-                        messagebox.showerror("格式錯誤", "GPT 權重必須是有效的 .ckpt 檔案。", parent=dlg)
-                        return
-                    dst_dir = os.path.join(GSV_ROOT, GPT_WEIGHT_SUBDIR)
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, os.path.basename(gp))
-                    if os.path.abspath(gp) != os.path.abspath(dst):
-                        shutil.copy2(gp, dst)
-                    sel_g = os.path.relpath(dst, GSV_ROOT).replace("\\", "/")
-                    imported.append(f"GPT: {os.path.basename(dst)}")
-                if sp:
-                    if not sp.lower().endswith(".pth") or not os.path.isfile(sp):
-                        messagebox.showerror("格式錯誤", "SoVITS 權重必須是有效的 .pth 檔案。", parent=dlg)
-                        return
-                    dst_dir = os.path.join(GSV_ROOT, SOVITS_WEIGHT_SUBDIR)
-                    os.makedirs(dst_dir, exist_ok=True)
-                    dst = os.path.join(dst_dir, os.path.basename(sp))
-                    if os.path.abspath(sp) != os.path.abspath(dst):
-                        shutil.copy2(sp, dst)
-                    sel_s = os.path.relpath(dst, GSV_ROOT).replace("\\", "/")
-                    imported.append(f"SoVITS: {os.path.basename(dst)}")
-                _rescan_weights(select_gpt=sel_g, select_sovits=sel_s)
-                status_var.set("已匯入 " + " / ".join(imported) + "（按「套用模型」生效）")
-                dlg.destroy()
-            except Exception as e:
-                messagebox.showerror("匯入失敗", str(e), parent=dlg)
-
-        def do_rescan():
-            _rescan_weights()
-            status_var.set(f"已重新掃描權重（GPT: {len(gpt_map)} / SoVITS: {len(sovits_map)}）")
-
-        pad = ttk.Frame(dlg, padding=12)
-        pad.pack(fill="both", expand=True)
-
-        ttk.Label(pad, text="① GPT 權重檔 (.ckpt) — 單獨選擇：").pack(anchor="w")
-        r1 = ttk.Frame(pad)
-        r1.pack(fill="x", pady=(2, 10))
-        ttk.Entry(r1, textvariable=gpt_src_var, state="readonly").pack(side="left", fill="x", expand=True)
-        ttk.Button(r1, text="選擇 .ckpt…", command=pick_gpt, width=12).pack(side="left", padx=(6, 0))
-
-        ttk.Label(pad, text="② SoVITS 權重檔 (.pth) — 單獨選擇：").pack(anchor="w")
-        r2 = ttk.Frame(pad)
-        r2.pack(fill="x", pady=(2, 12))
-        ttk.Entry(r2, textvariable=sovits_src_var, state="readonly").pack(side="left", fill="x", expand=True)
-        ttk.Button(r2, text="選擇 .pth…", command=pick_sovits, width=12).pack(side="left", padx=(6, 0))
-
-        r3 = ttk.Frame(pad)
-        r3.pack(fill="x", pady=(6, 0))
-        ttk.Button(r3, text="匯入並刷新", command=do_import).pack(side="left")
-        ttk.Button(r3, text="重新掃描清單", command=do_rescan).pack(side="left", padx=8)
-        ttk.Button(r3, text="開啟權重目錄", command=lambda: os.startfile(GSV_ROOT)).pack(side="left")
-        ttk.Button(r3, text="取消", command=dlg.destroy).pack(side="right")
-
-    btn_row = ttk.Frame(main_panel)
-    btn_row.pack(fill="x", padx=12, pady=(12, 0))
-    ttk.Button(btn_row, text="套用模型", command=apply_models).pack(side="left")
-    ttk.Button(btn_row, text="匯入權重", command=open_import_weights).pack(side="left", padx=(8, 0))
-    ttk.Button(btn_row, text="重新朗讀", command=replay_latest).pack(side="left", padx=8)
-    hist_toggle_btn = ttk.Button(btn_row, text="語音紀錄 ▸", command=_toggle_history_panel)
-    hist_toggle_btn.pack(side="right")
-
-    ttk.Label(main_panel, textvariable=status_var, foreground="#0066cc").pack(anchor="w", padx=12, pady=(10, 0))
-
-    # Collapsible right sidebar (LM Studio style)
-    hist_frame = ttk.LabelFrame(root, text="歷史語音側欄", padding=8)
-    hist_title_var = tk.StringVar(value=f"語音紀錄（0 / {MAX_HISTORY}）")
-    hist_detail_var = tk.StringVar(value="尚未有自動紀錄。對話開始朗讀後會自動出現在這裡。")
-
-    h_top = ttk.Frame(hist_frame)
-    h_top.pack(fill="x", pady=(0, 6))
-    ttk.Label(h_top, textvariable=hist_title_var).pack(side="left")
-    ttk.Button(h_top, text="清空紀錄", command=_confirm_clear_history, width=8).pack(side="right")
-    ttk.Button(h_top, text="開啟資料夾", command=_open_rec_root, width=10).pack(side="right", padx=(0, 6))
-
-    h_list_wrap = ttk.Frame(hist_frame)
-    h_list_wrap.pack(fill="both", expand=True)
-    h_scroll = ttk.Scrollbar(h_list_wrap, orient="vertical")
-    hist_listbox = tk.Listbox(
-        h_list_wrap,
-        yscrollcommand=h_scroll.set,
-        activestyle="none",
-        font=("Consolas", 9),
-        selectmode="browse",
-    )
-    h_scroll.config(command=hist_listbox.yview)
-    hist_listbox.pack(side="left", fill="both", expand=True)
-    h_scroll.pack(side="right", fill="y")
-    hist_listbox.bind("<<ListboxSelect>>", _on_history_select)
-    hist_listbox.bind("<Double-Button-1>", _preview_play_entry)
-
-    detail_lbl = ttk.Label(
-        hist_frame,
-        textvariable=hist_detail_var,
-        foreground="#444444",
-        wraplength=365,
-        justify="left",
-    )
-    detail_lbl.pack(fill="x", pady=(8, 8))
-
-    h_btns = ttk.Frame(hist_frame)
-    h_btns.pack(fill="x")
-    ttk.Button(h_btns, text="▶ 播放", command=_preview_play_entry).pack(side="left")
-    ttk.Button(h_btns, text="另存 (.wav+.txt)", command=_save_selected_entry).pack(side="left", padx=6)
-    ttk.Button(h_btns, text="開啟位置", command=_reveal_selected_entry).pack(side="left")
-
     READY = True
-
-
-def main():
-    _build_ui()
     threading.Thread(target=player, daemon=True).start()
     threading.Thread(target=synth_worker, daemon=True).start()
     threading.Thread(target=history_writer, daemon=True).start()
     threading.Thread(target=warmup_worker, daemon=True).start()
-    threading.Thread(target=watcher, daemon=True).start()
-    root.mainloop()
+    watcher()
 
 
 if __name__ == "__main__":

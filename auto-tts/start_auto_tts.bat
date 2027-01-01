@@ -34,5 +34,7 @@ if errorlevel 1 (
   exit /b 1
 )
 
-start "LM Auto TTS" /min /D "%SCRIPT_DIR%" "%PY_EXE%" "%SCRIPT_DIR%lm_auto_tts.py"
+set "PYW_EXE=%GSV_ROOT%\runtime\pythonw.exe"
+if not exist "%PYW_EXE%" set "PYW_EXE=%PY_EXE%"
+start "LM Auto TTS" /min /D "%SCRIPT_DIR%" "%PYW_EXE%" "%SCRIPT_DIR%lm_auto_tts.py"
 exit

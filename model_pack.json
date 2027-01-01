@@ -1,12 +1,12 @@
 {
-  "name": "Hoshino Ai v2ProPlus Clean Edition Demo Voice Pack (Non-Commercial Research)",
-  "preset_name": "溫柔日常 (Gentle Default)",
+  "name": "Hoshino Ai v2ProPlus v3 (270101B Clean Edition) Demo Voice Pack (Non-Commercial Research)",
+  "preset_name": "日常自然 270101B (Daily Natural Default)",
   "prompt_lang": "ja",
-  "ref_text": "本当に？その言葉を聞いて、アイドルになることを決めた。",
-  "gpt_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_Clean_v2ProPlus-e15.ckpt",
-  "gpt_filename": "Hoshino_Ai_Clean_v2ProPlus-e15.ckpt",
-  "sovits_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_Clean_v2ProPlus_e12_s336.pth",
-  "sovits_filename": "Hoshino_Ai_Clean_v2ProPlus_e12_s336.pth",
-  "ref_wav_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/ref_1_gentle.wav",
-  "ref_wav_filename": "ref_1_gentle.wav"
+  "ref_text": "これ預かっておいて！私が持ってたら絶対に紛失するでしょ？",
+  "gpt_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_270101B_v2ProPlus-e20.ckpt",
+  "gpt_filename": "Hoshino_Ai_270101B_v2ProPlus-e20.ckpt",
+  "sovits_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/Hoshino_Ai_270101B_v2ProPlus_e12_s324.pth",
+  "sovits_filename": "Hoshino_Ai_270101B_v2ProPlus_e12_s324.pth",
+  "ref_wav_url": "https://huggingface.co/panshoulz/GPT_SoVITS_v2pro_20250604_Hoshino_Ai_voice_model/resolve/main/270101B_Daily_2757.wav",
+  "ref_wav_filename": "270101B_Daily_2757.wav"
 }
