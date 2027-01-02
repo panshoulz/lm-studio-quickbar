@@ -1005,6 +1005,10 @@ class QuickBar:
             label="存檔 / 讀檔 (S/L)…",
             command=lambda: self._open_save_load_dialog(self._load_tts_params()),
         )
+        menu.add_command(
+            label="一鍵訓練新角色 (V1 雛形)…",
+            command=self._launch_auto_trainer,
+        )
         menu.add_separator()
 
         opt = self._get_tts_opt()
@@ -1253,6 +1257,20 @@ class QuickBar:
         b_ok.pack(side="left")
         self._make_btn(r_btn, "開啟參考目錄", lambda: (os.makedirs(ref_dir, exist_ok=True), os.startfile(ref_dir)), padx=8).pack(side="left", padx=8)
         self._make_btn(r_btn, "取消", dlg.destroy, padx=8).pack(side="right")
+
+    def _launch_auto_trainer(self):
+        tdir = self._voice_trigger_dir()
+        script = os.path.join(tdir, "auto_trainer.py")
+        if not os.path.isfile(script):
+            messagebox.showerror("錯誤", f"找不到訓練工具：\n{script}", parent=self.root)
+            return
+        gsv_root = self._tts_gsv_root()
+        pyw = os.path.join(gsv_root, "runtime", "pythonw.exe") if gsv_root else ""
+        py = pyw if (pyw and os.path.isfile(pyw)) else sys.executable
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        subprocess.Popen([py, script], cwd=tdir, env=env, creationflags=CREATE_NO_WINDOW)
 
     def _apply_character_profile(self, name, pcfg, on_ui_sync=None):
         cfg = self._load_tts_params()
@@ -1769,13 +1787,24 @@ class QuickBar:
         _add_slider("speed_factor", "speed_factor", 0.6, 1.5, 0.01)
 
         def _sync_panel_from_cfg(new_cfg):
+            nonlocal ref_opts, ref_key2lbl, ref_lbl2key
             cfg.update(new_cfg)
             if new_cfg.get("gpt_model"):
+                if new_cfg["gpt_model"] not in cb_gpt["values"]:
+                    cb_gpt.configure(values=self._scan_tts_models([".ckpt"]))
                 gpt_var.set(new_cfg["gpt_model"])
             if new_cfg.get("sovits_model"):
+                if new_cfg["sovits_model"] not in cb_sov["values"]:
+                    cb_sov.configure(values=self._scan_tts_models([".pth"]))
                 sov_var.set(new_cfg["sovits_model"])
-            if new_cfg.get("ref_preset") in ref_key2lbl:
-                ref_var.set(ref_key2lbl[new_cfg["ref_preset"]])
+            rk = new_cfg.get("ref_preset")
+            if rk and rk not in ref_key2lbl:
+                ref_opts = self._load_tts_ref_options()
+                ref_key2lbl = {k: l for k, l in ref_opts}
+                ref_lbl2key = {l: k for k, l in ref_opts}
+                cb_ref.configure(values=[l for _, l in ref_opts])
+            if rk in ref_key2lbl:
+                ref_var.set(ref_key2lbl[rk])
             str_var.set(stream_val2lbl.get(int(new_cfg.get("streaming_mode", 2)), TTS_STREAM_OPTIONS[0][1]))
             lng_var.set(lang_val2lbl.get(new_cfg.get("text_lang", "zh"), TTS_LANG_OPTIONS[0][1]))
             plng_var.set(lang_val2lbl.get(new_cfg.get("prompt_lang", "ja"), TTS_LANG_OPTIONS[1][1]))

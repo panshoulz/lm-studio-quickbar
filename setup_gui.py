@@ -159,8 +159,8 @@ def deploy_all(opts, log_fn):
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(qb_dir, fn))
 
-    # Copy Auto-TTS files (including one-click auto optimizer)
-    for fn in ("lm_auto_tts.py", "tts_auto_optimizer.py", "start_auto_tts.bat", "requirements.txt", "tts_config.example.json"):
+    # Copy Auto-TTS files (including one-click auto optimizer & trainer)
+    for fn in ("lm_auto_tts.py", "tts_auto_optimizer.py", "auto_trainer.py", "start_auto_tts.bat", "requirements.txt", "tts_config.example.json"):
         src = os.path.join(REPO_DIR, "auto-tts", fn)
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(tts_dir, fn))
