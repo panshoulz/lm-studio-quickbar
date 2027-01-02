@@ -2102,8 +2102,29 @@ class QuickBar:
                 break
             time.sleep(self.poll_sec)
 
-    def close(self):
+    def _shutdown_linked_services(self):
+        cmds = []
+        for it in self._btn_items:
+            sc = str(it.get("stop_cmd", "") or "").strip()
+            if sc:
+                cmds.append(sc)
+        if not cmds:
+            return
+        full_cmd = "; ".join(cmds)
+        try:
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-Command", full_cmd],
+                creationflags=CREATE_NO_WINDOW | getattr(subprocess, "DETACHED_PROCESS", 0x00000008),
+            )
+        except Exception:
+            pass
+
+    def close(self, stop_services=True):
+        if not self._alive:
+            return
         self._alive = False
+        if stop_services:
+            self._shutdown_linked_services()
         self._close_tts_panel()
         try:
             self.root.destroy()

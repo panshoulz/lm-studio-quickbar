@@ -201,7 +201,7 @@ def deploy_all(opts, log_fn):
                 "label": "Strata",
                 "launch": os.path.join(st_dir, "strata_console.bat"),
                 "port": 8080,
-                "toggle_stop_cmd": "",
+                "toggle_stop_cmd": f"& powershell -NoProfile -ExecutionPolicy Bypass -File '{os.path.join(st_dir, 'strata_probe.ps1')}' -Mode stop -Port 8080",
             },
         ],
     }
