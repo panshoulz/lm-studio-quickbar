@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 import shutil
@@ -11,11 +12,43 @@ import urllib.request
 REPO_DIR = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_INSTALL_DIR = os.path.join(os.path.expanduser("~"), "LM_Tools")
 DEFAULT_LM_EXE = os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "LM Studio", "LM Studio.exe")
+DEFAULT_CONV_DIR = os.path.join(os.path.expanduser("~"), ".lmstudio", "conversations")
 DEFAULT_STRATA_CMD = os.path.join(
     os.environ.get("LOCALAPPDATA", ""), "Strata", "terminal", "current", "bin", "strata.cmd"
 )
 MODEL_PACK_FILE = os.path.join(REPO_DIR, "model_pack.json")
 CREATE_NO_WINDOW = 0x08000000
+
+
+def _auto_detect_gsv_root():
+    """Scan common locations for an unzipped GPT-SoVITS directory containing api_v2.py."""
+    roots = [os.path.expanduser("~"), r"C:\\", r"D:\\", r"E:\\"]
+    for base in roots:
+        if not os.path.isdir(base):
+            continue
+        try:
+            for p in sorted(glob.glob(os.path.join(base, "GPT-SoVITS*")), reverse=True):
+                if os.path.isdir(p) and os.path.isfile(os.path.join(p, "api_v2.py")):
+                    return p
+        except Exception:
+            continue
+    return ""
+
+
+def _detect_weight_subdirs(gsv_root):
+    """Detect existing GPT/SoVITS weight folder names across v2ProPlus / v4 / v3 / v2."""
+    gpt_sub = "GPT_weights_v2ProPlus"
+    sov_sub = "SoVITS_weights_v2ProPlus"
+    if gsv_root and os.path.isdir(gsv_root):
+        for cand in ("GPT_weights_v2ProPlus", "GPT_weights_v4", "GPT_weights_v3", "GPT_weights_v2", "GPT_weights"):
+            if os.path.isdir(os.path.join(gsv_root, cand)):
+                gpt_sub = cand
+                break
+        for cand in ("SoVITS_weights_v2ProPlus", "SoVITS_weights_v4", "SoVITS_weights_v3", "SoVITS_weights_v2", "SoVITS_weights"):
+            if os.path.isdir(os.path.join(gsv_root, cand)):
+                sov_sub = cand
+                break
+    return gpt_sub, sov_sub
 
 
 def _detect_pythonw(gsv_root=""):
@@ -101,6 +134,7 @@ def deploy_all(opts, log_fn):
     """Run full deployment cleanly into opts['install_dir']."""
     inst_dir = os.path.abspath(opts["install_dir"].strip())
     lm_exe = opts["lm_exe"].strip()
+    conv_dir = opts.get("conv_dir", "").strip() or r"%USERPROFILE%\.lmstudio\conversations"
     gsv_root = opts["gsv_root"].strip()
     install_deps = bool(opts.get("install_deps", True))
     install_shortcut = bool(opts.get("install_shortcut", True))
@@ -125,8 +159,8 @@ def deploy_all(opts, log_fn):
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(qb_dir, fn))
 
-    # Copy Auto-TTS files
-    for fn in ("lm_auto_tts.py", "start_auto_tts.bat", "requirements.txt", "tts_config.example.json"):
+    # Copy Auto-TTS files (including one-click auto optimizer)
+    for fn in ("lm_auto_tts.py", "tts_auto_optimizer.py", "start_auto_tts.bat", "requirements.txt", "tts_config.example.json"):
         src = os.path.join(REPO_DIR, "auto-tts", fn)
         if os.path.isfile(src):
             shutil.copy2(src, os.path.join(tts_dir, fn))
@@ -177,28 +211,38 @@ def deploy_all(opts, log_fn):
 
     # Handle optional model pack download or local weight import into GPT-SoVITS
     ref_presets = {}
+    gpt_sub, sov_sub = _detect_weight_subdirs(gsv_root)
+    init_gpt_rel = ""
+    init_sov_rel = ""
+    init_ref_key = "default"
     if gsv_root and os.path.isdir(gsv_root):
-        gpt_dst_dir = os.path.join(gsv_root, "GPT_weights_v2ProPlus")
-        sovits_dst_dir = os.path.join(gsv_root, "SoVITS_weights_v2ProPlus")
+        gpt_dst_dir = os.path.join(gsv_root, gpt_sub)
+        sovits_dst_dir = os.path.join(gsv_root, sov_sub)
         ref_dst_dir = os.path.join(gsv_root, "Reference Audio")
 
         pack = _load_model_pack() if use_model_pack else None
         if pack:
             log_fn(f"4. 偵測到預裝語音模型包：{pack.get('name', 'Voice Pack')}")
             if pack.get("gpt_url"):
+                g_fn = pack.get("gpt_filename", "preset_gpt.ckpt")
+                g_dst = os.path.join(gpt_dst_dir, g_fn)
                 _download_file(
                     pack["gpt_url"],
-                    os.path.join(gpt_dst_dir, pack.get("gpt_filename", "preset_gpt.ckpt")),
+                    g_dst,
                     log_fn,
                     use_hf_mirror=use_hf_mirror,
                 )
+                init_gpt_rel = f"{gpt_sub}/{g_fn}"
             if pack.get("sovits_url"):
+                s_fn = pack.get("sovits_filename", "preset_sovits.pth")
+                s_dst = os.path.join(sovits_dst_dir, s_fn)
                 _download_file(
                     pack["sovits_url"],
-                    os.path.join(sovits_dst_dir, pack.get("sovits_filename", "preset_sovits.pth")),
+                    s_dst,
                     log_fn,
                     use_hf_mirror=use_hf_mirror,
                 )
+                init_sov_rel = f"{sov_sub}/{s_fn}"
             if pack.get("ref_wav_url"):
                 ref_path = os.path.join(ref_dst_dir, pack.get("ref_wav_filename", "preset_ref.wav"))
                 _download_file(pack["ref_wav_url"], ref_path, log_fn, use_hf_mirror=use_hf_mirror)
@@ -209,12 +253,14 @@ def deploy_all(opts, log_fn):
                     "text": pack.get("ref_text", ""),
                     "aux": [],
                 }
+                init_ref_key = "preset"
 
         if local_gpt and os.path.isfile(local_gpt):
             os.makedirs(gpt_dst_dir, exist_ok=True)
             dst = os.path.join(gpt_dst_dir, os.path.basename(local_gpt))
             if os.path.abspath(local_gpt) != os.path.abspath(dst):
                 shutil.copy2(local_gpt, dst)
+            init_gpt_rel = f"{gpt_sub}/{os.path.basename(dst)}"
             log_fn(f"   已匯入 GPT 權重：{os.path.basename(dst)}")
 
         if local_sovits and os.path.isfile(local_sovits):
@@ -222,6 +268,7 @@ def deploy_all(opts, log_fn):
             dst = os.path.join(sovits_dst_dir, os.path.basename(local_sovits))
             if os.path.abspath(local_sovits) != os.path.abspath(dst):
                 shutil.copy2(local_sovits, dst)
+            init_sov_rel = f"{sov_sub}/{os.path.basename(dst)}"
             log_fn(f"   已匯入 SoVITS 權重：{os.path.basename(dst)}")
 
         if local_ref_wav and os.path.isfile(local_ref_wav):
@@ -235,6 +282,7 @@ def deploy_all(opts, log_fn):
                 "text": local_ref_text,
                 "aux": [],
             }
+            init_ref_key = "custom"
             log_fn(f"   已匯入參考音訊：{os.path.basename(dst)}")
 
     if not ref_presets:
@@ -247,29 +295,49 @@ def deploy_all(opts, log_fn):
 
     tts_cfg = {
         "gsv_root": gsv_root or r"C:\path\to\GPT-SoVITS",
-        "conv_dir": r"%USERPROFILE%\.lmstudio\conversations",
+        "conv_dir": conv_dir,
         "api_host": "127.0.0.1",
         "api_port": 9880,
-        "gpt_weight_subdir": "GPT_weights_v2ProPlus",
-        "sovits_weight_subdir": "SoVITS_weights_v2ProPlus",
+        "gpt_weight_subdir": gpt_sub,
+        "sovits_weight_subdir": sov_sub,
         "ref_presets": ref_presets,
     }
     with open(os.path.join(tts_dir, "tts_config.json"), "w", encoding="utf-8", newline="\n") as f:
         json.dump(tts_cfg, f, ensure_ascii=False, indent=2)
-    log_fn("5. 已寫入 auto-tts/tts_config.json")
 
-    # Optionally install numpy + sounddevice into target Python
+    # Pre-initialize tts_params.txt if not present so new users don't start with empty paths
+    params_path = os.path.join(tts_dir, "tts_params.txt")
+    if not os.path.isfile(params_path):
+        init_lines = [
+            f"gpt_model={init_gpt_rel}",
+            f"sovits_model={init_sov_rel}",
+            "text_lang=zh",
+            "prompt_lang=ja",
+            "top_k=12",
+            "top_p=0.85",
+            "temperature=0.65",
+            "repetition_penalty=1.45",
+            "speed_factor=1.0",
+            "streaming_mode=2",
+            "min_chunk_length=16",
+            f"ref_preset={init_ref_key}",
+        ]
+        with open(params_path, "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(init_lines) + "\n")
+    log_fn(f"5. 已寫入 auto-tts/tts_config.json（權重子目錄：{gpt_sub} / {sov_sub}）")
+
+    # Optionally install numpy + sounddevice + faster-whisper into target Python
     if install_deps:
         py_exec = _detect_python(gsv_root)
         check = subprocess.run(
-            [py_exec, "-c", "import numpy, sounddevice"],
+            [py_exec, "-c", "import numpy, sounddevice, faster_whisper"],
             creationflags=CREATE_NO_WINDOW,
             capture_output=True,
         )
         if check.returncode == 0:
-            log_fn("6. 依賴檢查通過（numpy、sounddevice 已就緒）")
+            log_fn("6. 依賴檢查通過（numpy、sounddevice、faster-whisper 已就緒）")
         else:
-            log_fn(f"6. 正在安裝 Auto-TTS 套件（numpy、sounddevice）到 {py_exec} ...")
+            log_fn(f"6. 正在安裝語音與自動優化套件（numpy、sounddevice、faster-whisper）到 {py_exec} ...")
             req_file = os.path.join(tts_dir, "requirements.txt")
             res = subprocess.run(
                 [py_exec, "-m", "pip", "install", "-r", req_file],
@@ -306,14 +374,15 @@ class SetupWizard:
     def __init__(self):
         self.root = tk.Tk()
         self.root.title("LM Studio QuickBar 一鍵部署精靈")
-        self.root.geometry("680x680")
+        self.root.geometry("680x735")
         self.root.resizable(False, False)
 
         self.pack = _load_model_pack()
 
         self.install_dir_var = tk.StringVar(value=DEFAULT_INSTALL_DIR)
         self.lm_exe_var = tk.StringVar(value=DEFAULT_LM_EXE if os.path.isfile(DEFAULT_LM_EXE) else "")
-        self.gsv_root_var = tk.StringVar(value="")
+        self.conv_dir_var = tk.StringVar(value=DEFAULT_CONV_DIR if os.path.isdir(DEFAULT_CONV_DIR) else r"%USERPROFILE%\.lmstudio\conversations")
+        self.gsv_root_var = tk.StringVar(value=_auto_detect_gsv_root())
         self.local_gpt_var = tk.StringVar(value="")
         self.local_sovits_var = tk.StringVar(value="")
         self.local_ref_wav_var = tk.StringVar(value="")
@@ -363,13 +432,19 @@ class SetupWizard:
         )
         self._row_path(
             pad,
-            "③ GPT-SoVITS 專案目錄（選填；沒裝語音可先留空，之後再設）：",
+            "③ LM Studio 對話紀錄目錄（自動偵測；若你搬過 LM Studio 資料夾請手動定位）：",
+            self.conv_dir_var,
+            self._pick_conv_dir,
+        )
+        self._row_path(
+            pad,
+            "④ GPT-SoVITS 專案目錄（自動搜尋 api_v2.py 所在目錄；沒裝可先留空）：",
             self.gsv_root_var,
             self._pick_gsv_root,
         )
 
         # Optional voice weights box
-        box = ttk.LabelFrame(pad, text="④ 語音模型預裝（選填；之後也可在語音控制台點「匯入權重」）", padding=8)
+        box = ttk.LabelFrame(pad, text="⑤ 語音模型預裝（選填；之後也可在快速條控制面板點「匯入權重」）", padding=8)
         box.pack(fill="x", pady=(2, 8))
         if self.pack:
             ttk.Checkbutton(
@@ -415,7 +490,7 @@ class SetupWizard:
         opts_row = ttk.Frame(pad)
         opts_row.pack(fill="x", pady=(4, 8))
         ttk.Checkbutton(
-            opts_row, text="自動檢查並補裝 Auto-TTS 套件（numpy、sounddevice）", variable=self.install_deps_var
+            opts_row, text="自動檢查並補裝語音與一鍵優化套件（numpy、sounddevice、faster-whisper）", variable=self.install_deps_var
         ).pack(anchor="w")
         ttk.Checkbutton(
             opts_row, text="自動綁定桌面 LM Studio 捷徑聯動（會先備份原捷徑）", variable=self.install_shortcut_var
@@ -440,9 +515,19 @@ class SetupWizard:
         if p:
             self.lm_exe_var.set(p)
 
+    def _pick_conv_dir(self):
+        d = filedialog.askdirectory(
+            title="選擇 LM Studio conversations 對話紀錄資料夾",
+            initialdir=os.path.expandvars(self.conv_dir_var.get()) or os.path.expanduser("~"),
+        )
+        if d:
+            self.conv_dir_var.set(d)
+
     def _pick_gsv_root(self):
         d = filedialog.askdirectory(title="選擇 GPT-SoVITS 專案目錄（含 api_v2.py）")
         if d:
+            if not os.path.isfile(os.path.join(d, "api_v2.py")):
+                messagebox.showwarning("路徑提醒", "所選資料夾內沒找到 api_v2.py，請確認是否選到了 GPT-SoVITS 根目錄。")
             self.gsv_root_var.set(d)
 
     def _pick_gpt(self):
@@ -478,6 +563,7 @@ class SetupWizard:
         opts = {
             "install_dir": inst,
             "lm_exe": self.lm_exe_var.get(),
+            "conv_dir": self.conv_dir_var.get(),
             "gsv_root": self.gsv_root_var.get(),
             "install_deps": self.install_deps_var.get(),
             "install_shortcut": self.install_shortcut_var.get(),

@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 import urllib.parse
 import urllib.request
 
@@ -231,13 +231,34 @@ def _run_launch(cmd_or_path):
         subprocess.Popen(["cmd.exe", "/c", expanded], creationflags=CREATE_NO_WINDOW)
 
 
-def _run_stop(stop_cmd):
+def _run_stop(stop_cmd, wait=False):
     if not stop_cmd:
         return
-    subprocess.Popen(
-        ["powershell", "-NoProfile", "-Command", str(stop_cmd)],
-        creationflags=CREATE_NO_WINDOW,
-    )
+    if wait:
+        try:
+            subprocess.run(
+                ["powershell", "-NoProfile", "-Command", str(stop_cmd)],
+                creationflags=CREATE_NO_WINDOW,
+                timeout=8,
+            )
+        except Exception:
+            pass
+    else:
+        subprocess.Popen(
+            ["powershell", "-NoProfile", "-Command", str(stop_cmd)],
+            creationflags=CREATE_NO_WINDOW,
+        )
+
+
+def _read_log_tail(path, max_lines=14):
+    if not path or not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip() for ln in f.readlines() if ln.strip()]
+        return "\n".join(lines[-max_lines:])
+    except Exception:
+        return ""
 
 
 def _load_pos():
@@ -279,11 +300,17 @@ class QuickBar:
         self._voice_btn_idx = None
         self._server_btn_idx = None
         self._voice_resetting = False
+        self._voice_starting = False
         self._prev_server_state = "init"
         self._toast_win = None
         self._toast_after_id = None
         self._tts_panel = None
         self._tts_save_after = None
+        self._opt_win = None
+        self._opt_cancel = None
+        self._opt_running = False
+        self._active_profile = ""
+        self._tts_opt_mod = None
 
         self.collapsed = False
         self._dragging = False
@@ -536,6 +563,9 @@ class QuickBar:
 
     def _on_btn_click(self, idx):
         item = self._btn_items[idx]
+        if idx == self._voice_btn_idx:
+            self._toggle_voice_silent(item)
+            return
         if item["active"] and item["stop_cmd"]:
             item["widget"].configure(text=f"… {item['label']}", fg=self.AMBER)
             threading.Thread(target=_run_stop, args=(item["stop_cmd"],), daemon=True).start()
@@ -545,6 +575,205 @@ class QuickBar:
                 item["widget"].configure(text=f"… {item['label']}", fg=self.AMBER)
             threading.Thread(target=_run_launch, args=(item["launch"],), daemon=True).start()
             self.root.after(2000, self.refresh_now)
+
+    def _get_tts_opt(self):
+        if self._tts_opt_mod is not None:
+            return self._tts_opt_mod
+        tdir = self._voice_trigger_dir()
+        if tdir and os.path.isdir(tdir) and tdir not in sys.path:
+            sys.path.insert(0, tdir)
+        try:
+            import tts_auto_optimizer as mod
+            self._tts_opt_mod = mod
+        except Exception:
+            self._tts_opt_mod = None
+        return self._tts_opt_mod
+
+    def _warmup_tts_api(self):
+        try:
+            tdir = self._voice_trigger_dir()
+            tcfg = self._load_tts_config()
+            host = str(tcfg.get("api_host", "127.0.0.1"))
+            port = int(tcfg.get("api_port", 9880))
+            cfg = self._load_tts_params()
+            if cfg.get("gpt_model") and cfg.get("sovits_model"):
+                self._apply_tts_models_api(cfg["gpt_model"], cfg["sovits_model"])
+            opt = self._get_tts_opt()
+            ref_wav, ref_txt = ("", "")
+            if opt is not None:
+                ref_wav, ref_txt = opt.resolve_ref_info(cfg.get("ref_preset", ""), base_dir=tdir)
+            if not ref_wav or not os.path.isfile(ref_wav):
+                return
+            payload = {
+                "text": "你好。",
+                "text_lang": cfg.get("text_lang", "zh"),
+                "ref_audio_path": ref_wav,
+                "prompt_text": ref_txt,
+                "prompt_lang": cfg.get("prompt_lang", "ja"),
+                "top_k": int(cfg.get("top_k", 12)),
+                "top_p": float(cfg.get("top_p", 0.85)),
+                "temperature": float(cfg.get("temperature", 0.65)),
+                "repetition_penalty": float(cfg.get("repetition_penalty", 1.45)),
+                "speed_factor": float(cfg.get("speed_factor", 1.0)),
+                "text_split_method": "cut5",
+                "batch_size": 1,
+                "media_type": "wav",
+                "streaming_mode": False,
+            }
+            req = urllib.request.Request(
+                f"http://{host}:{port}/tts",
+                data=json.dumps(payload).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=25) as resp:
+                resp.read()
+        except Exception:
+            pass
+
+    def _start_voice_tts_silent(self, stop_cmd="", timeout_s=90.0):
+        tdir = self._voice_trigger_dir()
+        tcfg = self._load_tts_config()
+        gsv_root = os.path.expandvars(str(tcfg.get("gsv_root", "")))
+        host = str(tcfg.get("api_host", "127.0.0.1"))
+        port = int(tcfg.get("api_port", 9880))
+
+        if stop_cmd:
+            _run_stop(stop_cmd, wait=True)
+            time.sleep(0.3)
+
+        gsv_py = os.path.join(gsv_root, "runtime", "python.exe")
+        gsv_pyw = os.path.join(gsv_root, "runtime", "pythonw.exe")
+        if not os.path.isfile(gsv_py):
+            gsv_py = sys.executable
+        api_py = os.path.join(gsv_root, "api_v2.py")
+        auto_script = os.path.join(tdir, "lm_auto_tts.py")
+        params_file = os.path.join(tdir, "tts_params.txt")
+        api_log = os.path.join(tdir, "tts_api.log")
+        daemon_log = os.path.join(tdir, "tts_daemon.log")
+
+        if not gsv_root or not os.path.isfile(api_py):
+            return False, f"找不到 GPT-SoVITS api_v2.py：\n{api_py}\n請重新執行 Setup.bat 定位 GPT-SoVITS 目錄。"
+        if not os.path.isfile(auto_script):
+            return False, f"找不到自動朗讀腳本：\n{auto_script}"
+
+        os.makedirs(tdir, exist_ok=True)
+        utf8_env = os.environ.copy()
+        utf8_env["PYTHONUTF8"] = "1"
+        utf8_env["PYTHONIOENCODING"] = "utf-8"
+        utf8_env["PYTHONUNBUFFERED"] = "1"
+
+        try:
+            log_f = open(api_log, "w", encoding="utf-8", errors="replace")
+        except Exception as e:
+            return False, f"無法建立日誌檔 {api_log}：\n{e}"
+
+        try:
+            api_proc = subprocess.Popen(
+                [gsv_py, "api_v2.py", "-a", host, "-p", str(port), "-c", "GPT_SoVITS/configs/tts_infer.yaml"],
+                cwd=gsv_root,
+                env=utf8_env,
+                stdout=log_f,
+                stderr=subprocess.STDOUT,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as e:
+            log_f.close()
+            return False, f"啟動 GPT-SoVITS 失敗：\n{e}"
+        finally:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+
+        deadline = time.monotonic() + timeout_s
+        docs_url = f"http://{host}:{port}/docs"
+        ready = False
+        while time.monotonic() < deadline:
+            if api_proc.poll() is not None:
+                tail = _read_log_tail(api_log)
+                msg = f"GPT-SoVITS 進程異常結束（退出碼 {api_proc.returncode}）。"
+                if tail:
+                    msg += f"\n\n日誌尾端：\n{tail}"
+                return False, msg
+            try:
+                with urllib.request.urlopen(docs_url, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        ready = True
+                        break
+            except Exception:
+                pass
+            time.sleep(0.25)
+
+        if not ready:
+            tail = _read_log_tail(api_log)
+            msg = f"GPT-SoVITS（{host}:{port}）啟動逾時（超過 {int(timeout_s)} 秒）。"
+            if tail:
+                msg += f"\n\n日誌尾端：\n{tail}"
+            return False, msg
+
+        py_daemon = gsv_pyw if os.path.isfile(gsv_pyw) else gsv_py
+        try:
+            dlog_f = open(daemon_log, "w", encoding="utf-8", errors="replace")
+        except Exception:
+            dlog_f = None
+        try:
+            daemon_proc = subprocess.Popen(
+                [py_daemon, auto_script, params_file],
+                cwd=tdir,
+                env=utf8_env,
+                stdout=dlog_f if dlog_f is not None else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if dlog_f is not None else subprocess.DEVNULL,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception as e:
+            if dlog_f is not None:
+                dlog_f.close()
+            return False, f"API 已啟動，但啟動 lm_auto_tts.py 失敗：\n{e}"
+        finally:
+            if dlog_f is not None:
+                try:
+                    dlog_f.close()
+                except Exception:
+                    pass
+
+        time.sleep(0.6)
+        if daemon_proc.poll() is not None:
+            tail = _read_log_tail(daemon_log)
+            msg = f"自動朗讀模組 lm_auto_tts.py 異常閃退（退出碼 {daemon_proc.returncode}）。"
+            if tail:
+                msg += f"\n\n日誌尾端：\n{tail}"
+            return False, msg
+
+        self._warmup_tts_api()
+        return True, "ok"
+
+    def _toggle_voice_silent(self, item):
+        if self._voice_resetting or self._voice_starting:
+            return
+        if item["active"]:
+            item["widget"].configure(text="… 關閉中", fg=self.AMBER)
+            if item.get("stop_cmd"):
+                threading.Thread(target=_run_stop, args=(item["stop_cmd"],), daemon=True).start()
+            self.root.after(1200, self.refresh_now)
+        else:
+            self._voice_starting = True
+            item["widget"].configure(text="… 啟動中", fg=self.AMBER)
+
+            def _do():
+                ok, err = self._start_voice_tts_silent(stop_cmd=item.get("stop_cmd", ""))
+                self._voice_starting = False
+                if not self._alive:
+                    return
+                if ok:
+                    self.root.after(0, self.refresh_now)
+                else:
+                    def _err():
+                        self.refresh_now()
+                        messagebox.showerror("TTS 語音啟動失敗", err, parent=self.root)
+                    self.root.after(0, _err)
+
+            threading.Thread(target=_do, daemon=True).start()
 
     def toggle_fold(self):
         self.collapsed = not self.collapsed
@@ -765,10 +994,30 @@ class QuickBar:
         menu = tk.Menu(self.root, **menu_kw)
         panel_open = self._tts_panel is not None and self._tts_panel.winfo_exists()
         menu.add_command(
-            label="收起 TTS 調音面板" if panel_open else "展開 TTS 調音面板…",
+            label="收起 TTS 控制面板" if panel_open else "展開 TTS 控制面板…",
             command=self._toggle_tts_panel,
         )
+        menu.add_command(
+            label="一鍵自動優化目前模型…",
+            command=lambda: self._open_auto_opt_dialog(self._load_tts_params()),
+        )
+        menu.add_command(
+            label="存檔 / 讀檔 (S/L)…",
+            command=lambda: self._open_save_load_dialog(self._load_tts_params()),
+        )
         menu.add_separator()
+
+        opt = self._get_tts_opt()
+        if opt is not None:
+            prof_menu = tk.Menu(menu, **menu_kw)
+            profiles = opt.load_profiles(cfg, base_dir=self._voice_trigger_dir())
+            for pname, pcfg in profiles.items():
+                mark = "✓ " if pname == self._active_profile else "   "
+                prof_menu.add_command(
+                    label=mark + pname,
+                    command=lambda n=pname, pc=pcfg: self._apply_character_profile(n, pc),
+                )
+            menu.add_cascade(label="切換角色模型（多模型）", menu=prof_menu)
 
         ref_menu = tk.Menu(menu, **menu_kw)
         cur_ref = cfg.get("ref_preset", "")
@@ -807,6 +1056,11 @@ class QuickBar:
         menu.add_command(
             label="開啟語音紀錄資料夾",
             command=lambda: (os.makedirs(rec_root, exist_ok=True), os.startfile(rec_root)),
+        )
+        api_log_path = os.path.join(self._voice_trigger_dir(), "tts_api.log")
+        menu.add_command(
+            label="開啟語音日誌 (tts_api.log)",
+            command=lambda: os.startfile(api_log_path) if os.path.isfile(api_log_path) else self._show_toast("尚未產生 tts_api.log", accent=self.MUTED),
         )
         try:
             x = self.tts_menu_btn.winfo_rootx()
@@ -1000,6 +1254,275 @@ class QuickBar:
         self._make_btn(r_btn, "開啟參考目錄", lambda: (os.makedirs(ref_dir, exist_ok=True), os.startfile(ref_dir)), padx=8).pack(side="left", padx=8)
         self._make_btn(r_btn, "取消", dlg.destroy, padx=8).pack(side="right")
 
+    def _apply_character_profile(self, name, pcfg, on_ui_sync=None):
+        cfg = self._load_tts_params()
+        for k in (
+            "gpt_model", "sovits_model", "text_lang", "prompt_lang",
+            "top_k", "top_p", "temperature", "repetition_penalty",
+            "speed_factor", "streaming_mode", "min_chunk_length", "ref_preset",
+        ):
+            if k in pcfg:
+                cfg[k] = pcfg[k]
+        self._active_profile = name
+        try:
+            self._save_tts_params(cfg)
+        except Exception:
+            pass
+        if callable(on_ui_sync):
+            try:
+                on_ui_sync(cfg)
+            except Exception:
+                pass
+        self._apply_current_tts_models(cfg["gpt_model"], cfg["sovits_model"])
+        self._show_toast(f"已切換角色：{name}", accent=self.CYAN, duration_ms=2400)
+
+    def _apply_snapshot_cfg(self, snap_cfg, toast_label, on_loaded=None):
+        cfg = self._load_tts_params()
+        prev_g = cfg.get("gpt_model")
+        prev_s = cfg.get("sovits_model")
+        for k, v in (snap_cfg or {}).items():
+            cfg[k] = v
+        try:
+            self._save_tts_params(cfg)
+        except Exception:
+            pass
+        if callable(on_loaded):
+            try:
+                on_loaded(cfg)
+            except Exception:
+                pass
+        if cfg.get("gpt_model") != prev_g or cfg.get("sovits_model") != prev_s:
+            self._apply_current_tts_models(cfg["gpt_model"], cfg["sovits_model"])
+        self._show_toast(toast_label, accent=self.GREEN, duration_ms=2600)
+
+    def _open_save_load_dialog(self, cfg, on_loaded=None):
+        opt = self._get_tts_opt()
+        if opt is None:
+            messagebox.showerror("錯誤", "找不到 tts_auto_optimizer.py 模組。", parent=self.root)
+            return
+        tdir = self._voice_trigger_dir()
+        parent = self._tts_panel if (self._tts_panel is not None and self._tts_panel.winfo_exists()) else self.root
+        dlg = tk.Toplevel(parent)
+        dlg.title("語音參數 存檔 / 讀檔（S/L）")
+        dlg.geometry("520x360")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG)
+        dlg.attributes("-topmost", True)
+        dlg.transient(parent)
+        dlg.grab_set()
+
+        pad = tk.Frame(dlg, bg=self.BG, padx=12, pady=10)
+        pad.pack(fill="both", expand=True)
+
+        tk.Label(pad, text="手動存檔（保存目前模型、語氣與全部微調參數）", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 9, "bold")).pack(anchor="w")
+        save_row = tk.Frame(pad, bg=self.BG)
+        save_row.pack(fill="x", pady=(4, 10))
+        name_var = tk.StringVar(value="")
+        tk.Entry(save_row, textvariable=name_var, bg=self.BTN_BG, fg=self.FG, insertbackground=self.FG, bd=1, relief="solid").pack(side="left", fill="x", expand=True, ipady=3)
+
+        tk.Label(pad, text="存檔列表（點選任一筆後按「讀檔」，可隨時回到過去狀態）", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        lb = tk.Listbox(pad, bg=self.BTN_BG, fg=self.FG, selectbackground=self.BTN_HOVER, selectforeground=self.CYAN, font=("Consolas", 9), bd=1, relief="solid", activestyle="none", height=11)
+        lb.pack(fill="both", expand=True, pady=(3, 8))
+
+        slots_cache = []
+
+        def _refresh_list():
+            nonlocal slots_cache
+            lb.delete(0, "end")
+            data = opt.load_saves(base_dir=tdir)
+            slots_cache = list(data.get("slots", []))
+            if not slots_cache:
+                lb.insert("end", "（目前尚無存檔，可先在上方建立一個存檔）")
+                return
+            for s in slots_cache:
+                scfg = s.get("cfg", {})
+                gname = os.path.basename(str(scfg.get("gpt_model", "")))[:18]
+                lb.insert(
+                    "end",
+                    f"[{s.get('ts', '')}] {s.get('name', '未命名')} | t={scfg.get('temperature', '-')} r={scfg.get('repetition_penalty', '-')} s={scfg.get('speed_factor', '-')} | {gname}",
+                )
+
+        def _do_save():
+            cur = self._load_tts_params()
+            cur.update(cfg)
+            nm = name_var.get().strip() or f"手動存檔 {time.strftime('%H:%M')}"
+            opt.create_manual_save(nm, cur, base_dir=tdir)
+            name_var.set("")
+            _refresh_list()
+            self._show_toast(f"已存檔：{nm}", accent=self.GREEN, duration_ms=2200)
+
+        def _do_load():
+            sel = lb.curselection()
+            if not sel or not slots_cache or sel[0] >= len(slots_cache):
+                self._show_toast("請先點選一筆存檔", accent=self.AMBER, duration_ms=2000)
+                return
+            slot = slots_cache[sel[0]]
+            self._apply_snapshot_cfg(slot.get("cfg", {}), f"已讀檔：{slot.get('name', '')}", on_loaded=on_loaded)
+            dlg.destroy()
+
+        def _do_del():
+            sel = lb.curselection()
+            if not sel or not slots_cache or sel[0] >= len(slots_cache):
+                return
+            opt.delete_save_slot(slots_cache[sel[0]].get("id"), base_dir=tdir)
+            _refresh_list()
+
+        b_save = self._make_btn(save_row, "建立存檔", _do_save, padx=10)
+        b_save.configure(fg=self.GREEN)
+        b_save.pack(side="left", padx=(6, 0))
+
+        btn_row = tk.Frame(pad, bg=self.BG)
+        btn_row.pack(fill="x")
+        b_load = self._make_btn(btn_row, "讀取選中存檔", _do_load, padx=10)
+        b_load.configure(fg=self.CYAN)
+        b_load.pack(side="left", padx=(0, 6))
+        self._make_btn(btn_row, "刪除存檔", _do_del, padx=8).pack(side="left")
+        self._make_btn(btn_row, "關閉", dlg.destroy, padx=10).pack(side="right")
+
+        lb.bind("<Double-Button-1>", lambda _e: _do_load())
+        _refresh_list()
+
+    def _open_auto_opt_dialog(self, cfg, on_applied=None):
+        opt = self._get_tts_opt()
+        if opt is None:
+            messagebox.showerror("錯誤", "找不到 tts_auto_optimizer.py 模組。", parent=self.root)
+            return
+        tdir = self._voice_trigger_dir()
+        tcfg = self._load_tts_config()
+        port = int(tcfg.get("api_port", 9880))
+        if not self._voice_is_active() and not _port_open(port):
+            self._show_toast("請先點快速條『語音』啟動 TTS 服務再自動優化", accent=self.AMBER, duration_ms=3200)
+            return
+        if self._opt_win is not None and self._opt_win.winfo_exists():
+            try:
+                self._opt_win.lift()
+                return
+            except Exception:
+                pass
+
+        parent = self._tts_panel if (self._tts_panel is not None and self._tts_panel.winfo_exists()) else self.root
+        dlg = tk.Toplevel(parent)
+        dlg.title("一鍵自動優化（V1）")
+        dlg.geometry("500x360")
+        dlg.resizable(False, False)
+        dlg.configure(bg=self.BG)
+        dlg.attributes("-topmost", True)
+        dlg.transient(parent)
+        self._opt_win = dlg
+        self._opt_cancel = threading.Event()
+        self._opt_running = True
+
+        pad = tk.Frame(dlg, bg=self.BG, padx=12, pady=10)
+        pad.pack(fill="both", expand=True)
+
+        tk.Label(pad, text="自動評測 5 組參數（解決錯字 / 爆音 / 拖音 / 悶聲）", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 10, "bold")).pack(anchor="w")
+        status_var = tk.StringVar(value="準備開始…")
+        tk.Label(pad, textvariable=status_var, bg=self.BG, fg=self.FG, font=("Segoe UI", 9)).pack(anchor="w", pady=(6, 4))
+
+        style = ttk.Style(dlg)
+        try:
+            style.theme_use("clam")
+        except Exception:
+            pass
+        style.configure("QB.Horizontal.TProgressbar", troughcolor=self.BTN_BG, background=self.CYAN, bordercolor=self.BORDER, lightcolor=self.CYAN, darkcolor=self.CYAN)
+        pbar = ttk.Progressbar(pad, orient="horizontal", length=470, mode="determinate", maximum=100, style="QB.Horizontal.TProgressbar")
+        pbar.pack(fill="x", pady=(0, 8))
+
+        log_box = tk.Text(pad, height=12, bg=self.BTN_BG, fg=self.FG, font=("Consolas", 9), bd=1, relief="solid", state="disabled", wrap="word")
+        log_box.pack(fill="both", expand=True)
+
+        btn_row = tk.Frame(pad, bg=self.BG)
+        btn_row.pack(fill="x", pady=(8, 0))
+
+        pre_opt_snap = opt.save_auto_backup(dict(cfg), reason="自動優化前", base_dir=tdir)
+
+        def _append_log(line):
+            if not dlg.winfo_exists():
+                return
+            log_box.configure(state="normal")
+            log_box.insert("end", line + "\n")
+            log_box.see("end")
+            log_box.configure(state="disabled")
+
+        def _do_rollback():
+            if not pre_opt_snap or not pre_opt_snap.get("cfg"):
+                return
+            self._apply_snapshot_cfg(pre_opt_snap["cfg"], "已讀檔還原到優化前狀態", on_loaded=on_applied)
+            _append_log("[還原] 已讀檔還原為優化前參數。")
+
+        rollback_btn = self._make_btn(btn_row, "不滿意：讀檔還原", _do_rollback, padx=10)
+        rollback_btn.configure(fg=self.AMBER)
+
+        def _on_cancel():
+            if self._opt_cancel is not None:
+                self._opt_cancel.set()
+            if not self._opt_running:
+                try:
+                    dlg.destroy()
+                except Exception:
+                    pass
+            else:
+                status_var.set("正在取消…")
+
+        close_btn = self._make_btn(btn_row, "取消", _on_cancel, padx=10)
+        close_btn.pack(side="right")
+        dlg.protocol("WM_DELETE_WINDOW", _on_cancel)
+
+        def _progress(pct, msg):
+            if not dlg.winfo_exists():
+                return
+            self.root.after(0, lambda: dlg.winfo_exists() and (pbar.configure(value=pct), status_var.set(f"[{pct}%] {msg}")))
+
+        def _worker():
+            res = opt.run_auto_optimize(dict(cfg), progress_cb=_progress, cancel_event=self._opt_cancel, base_dir=tdir)
+            self._opt_running = False
+
+            def _finish():
+                if not dlg.winfo_exists():
+                    return
+                close_btn.configure(text="關閉")
+                if not res.get("ok"):
+                    status_var.set("優化未完成：" + res.get("error", "未知錯誤"))
+                    _append_log("[失敗] " + res.get("error", "未知錯誤"))
+                    return
+                best_cfg = res["best_cfg"]
+                self._save_tts_params(best_cfg)
+                if self._active_profile:
+                    profs = opt.load_profiles(best_cfg, base_dir=tdir)
+                    if self._active_profile in profs:
+                        profs[self._active_profile].update(best_cfg)
+                        profs[self._active_profile]["last_opt_score"] = res["best_score"]
+                        profs[self._active_profile]["last_opt_summary"] = f"{res['best_label']} ({res['best_score']}分)"
+                        opt.save_profiles(profs, base_dir=tdir)
+                if callable(on_applied):
+                    try:
+                        on_applied(best_cfg)
+                    except Exception:
+                        pass
+                rollback_btn.pack(side="left")
+
+                ra = res.get("ref_audit", {})
+                m = res.get("metrics", {})
+                _append_log(f"=== 參考音體檢：{ra.get('score', 0)} 分 ===")
+                _append_log("  " + "；".join(ra.get("issues", [])))
+                _append_log("")
+                _append_log(f"=== 最佳方案：{res['best_label']}（總分 {res['best_score']} / 100）===")
+                _append_log(f"  錯字率 CER={m.get('cer_pct')}% | 爆音={m.get('clips')} | 語速={m.get('s_per_char')}s/字 | 清晰度={m.get('clarity_pct')}%")
+                _append_log(f"  已套用：top_k={best_cfg['top_k']}, top_p={best_cfg['top_p']}, temp={best_cfg['temperature']}, rep={best_cfg['repetition_penalty']}, speed={best_cfg['speed_factor']}")
+                _append_log("")
+                _append_log("=== 候選排行 ===")
+                for r in res.get("all_results", []):
+                    rm = r["metrics"]
+                    _append_log(f"  {r['score']:5.1f}分 | {r['label']:<6} | CER={rm['cer_pct']}% clips={rm['clips']} spc={rm['s_per_char']}")
+                if res.get("notes"):
+                    _append_log("")
+                    _append_log("備註：" + " / ".join(res["notes"]))
+                self._show_toast(f"自動優化完成：{res['best_label']}（{res['best_score']}分）", accent=self.GREEN if res["best_score"] >= 75 else self.AMBER, duration_ms=3600)
+
+            self.root.after(0, _finish)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def _close_tts_panel(self):
         if self._tts_save_after is not None:
             try:
@@ -1072,7 +1595,7 @@ class QuickBar:
 
         hdr = tk.Frame(box, bg=self.BG)
         hdr.pack(fill="x", pady=(0, 6))
-        tk.Label(hdr, text="TTS 快捷調音面板", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 10, "bold")).pack(side="left")
+        tk.Label(hdr, text="TTS 控制面板（多模型 / 自動優化 / 手動微調）", bg=self.BG, fg=self.CYAN, font=("Segoe UI", 10, "bold")).pack(side="left")
         self._make_btn(hdr, "收起 ×", self._close_tts_panel, padx=6).pack(side="right")
 
         def _schedule_save():
@@ -1082,6 +1605,56 @@ class QuickBar:
                 except Exception:
                     pass
             self._tts_save_after = self.root.after(120, lambda: self._save_tts_params(cfg))
+
+        opt = self._get_tts_opt()
+        tdir = self._voice_trigger_dir()
+        profiles_map = opt.load_profiles(cfg, base_dir=tdir) if opt is not None else {}
+        prof_names = list(profiles_map.keys())
+        cur_prof = self._active_profile if self._active_profile in prof_names else (prof_names[0] if prof_names else "")
+        self._active_profile = cur_prof
+        prof_var = tk.StringVar(value=cur_prof)
+
+        if opt is not None:
+            tk.Label(box, text="角色設定檔（一鍵切換其他 GPT-SoVITS 模型）", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+            row_prof = tk.Frame(box, bg=self.BG)
+            row_prof.pack(fill="x", pady=(1, 6))
+            cb_prof = ttk.Combobox(row_prof, textvariable=prof_var, values=prof_names, state="readonly", width=34, style="QB.TCombobox")
+            cb_prof.pack(side="left", fill="x", expand=True)
+
+            def _save_cur_as_profile():
+                name = simpledialog.askstring("存成角色設定檔", "輸入角色名稱（例如：角色A / 角色B）：", initialvalue=prof_var.get(), parent=pw)
+                if not name or not name.strip():
+                    return
+                name = name.strip()
+                profs = opt.load_profiles(cfg, base_dir=tdir)
+                snap = dict(cfg)
+                snap["gpt_model"] = gpt_var.get()
+                snap["sovits_model"] = sov_var.get()
+                profs[name] = snap
+                opt.save_profiles(profs, base_dir=tdir)
+                self._active_profile = name
+                names = list(profs.keys())
+                cb_prof.configure(values=names)
+                prof_var.set(name)
+                self._show_toast(f"已儲存角色：{name}", accent=self.GREEN, duration_ms=2200)
+
+            def _del_cur_profile():
+                name = prof_var.get().strip()
+                profs = opt.load_profiles(cfg, base_dir=tdir)
+                if len(profs) <= 1:
+                    self._show_toast("至少保留一個角色設定檔", accent=self.AMBER, duration_ms=2000)
+                    return
+                if name in profs and messagebox.askyesno("刪除角色", f"確定刪除角色設定檔「{name}」？（不會刪除權重檔）", parent=pw):
+                    del profs[name]
+                    opt.save_profiles(profs, base_dir=tdir)
+                    names = list(profs.keys())
+                    cb_prof.configure(values=names)
+                    prof_var.set(names[0])
+                    self._active_profile = names[0]
+                    self._show_toast(f"已刪除角色：{name}", accent=self.AMBER, duration_ms=2000)
+
+            self._make_btn(row_prof, "存成角色", _save_cur_as_profile, padx=6).pack(side="left", padx=(4, 2))
+            self._make_btn(row_prof, "刪", _del_cur_profile, padx=5).pack(side="left")
 
         tk.Label(box, text="GPT 權重 (.ckpt)", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
         gpt_var = tk.StringVar(value=cfg["gpt_model"] if cfg["gpt_model"] in gpt_list else (gpt_list[0] if gpt_list else cfg["gpt_model"]))
@@ -1121,10 +1694,10 @@ class QuickBar:
         cb_str.bind("<<ComboboxSelected>>", _on_str_sel)
 
         c2 = tk.Frame(row_ml, bg=self.BG)
-        c2.pack(side="left", fill="x", expand=True)
+        c2.pack(side="left", fill="x", expand=True, padx=(0, 6))
         tk.Label(c2, text="朗讀語言", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
         lng_var = tk.StringVar(value=lang_val2lbl.get(cfg.get("text_lang", "zh"), TTS_LANG_OPTIONS[0][1]))
-        cb_lng = ttk.Combobox(c2, textvariable=lng_var, values=[l for _, l in TTS_LANG_OPTIONS], state="readonly", width=16, style="QB.TCombobox")
+        cb_lng = ttk.Combobox(c2, textvariable=lng_var, values=[l for _, l in TTS_LANG_OPTIONS], state="readonly", width=13, style="QB.TCombobox")
         cb_lng.pack(fill="x", pady=1)
 
         def _on_lng_sel(_e=None):
@@ -1132,6 +1705,21 @@ class QuickBar:
             self._save_tts_params(cfg)
 
         cb_lng.bind("<<ComboboxSelected>>", _on_lng_sel)
+
+        c3 = tk.Frame(row_ml, bg=self.BG)
+        c3.pack(side="left", fill="x", expand=True)
+        tk.Label(c3, text="參考語種", bg=self.BG, fg=self.MUTED, font=("Segoe UI", 8)).pack(anchor="w")
+        plng_var = tk.StringVar(value=lang_val2lbl.get(cfg.get("prompt_lang", "ja"), TTS_LANG_OPTIONS[1][1]))
+        cb_plng = ttk.Combobox(c3, textvariable=plng_var, values=[l for _, l in TTS_LANG_OPTIONS], state="readonly", width=13, style="QB.TCombobox")
+        cb_plng.pack(fill="x", pady=1)
+
+        def _on_plng_sel(_e=None):
+            cfg["prompt_lang"] = lang_lbl2val.get(plng_var.get(), "ja")
+            self._save_tts_params(cfg)
+
+        cb_plng.bind("<<ComboboxSelected>>", _on_plng_sel)
+
+        slider_widgets = {}
 
         def _add_slider(title, key, lo, hi, step, is_int=False):
             fr = tk.Frame(box, bg=self.BG)
@@ -1172,12 +1760,39 @@ class QuickBar:
             sc.set(cfg[key])
             sc.pack(side="left", fill="x", expand=True, padx=4)
             val_lbl.pack(side="right")
+            slider_widgets[key] = (sc, val_lbl, is_int)
 
         _add_slider("top_k", "top_k", 1, 50, 1, is_int=True)
         _add_slider("top_p", "top_p", 0.1, 1.0, 0.01)
         _add_slider("temperature", "temperature", 0.1, 1.5, 0.01)
         _add_slider("repetition_penalty", "repetition_penalty", 1.0, 2.0, 0.01)
         _add_slider("speed_factor", "speed_factor", 0.6, 1.5, 0.01)
+
+        def _sync_panel_from_cfg(new_cfg):
+            cfg.update(new_cfg)
+            if new_cfg.get("gpt_model"):
+                gpt_var.set(new_cfg["gpt_model"])
+            if new_cfg.get("sovits_model"):
+                sov_var.set(new_cfg["sovits_model"])
+            if new_cfg.get("ref_preset") in ref_key2lbl:
+                ref_var.set(ref_key2lbl[new_cfg["ref_preset"]])
+            str_var.set(stream_val2lbl.get(int(new_cfg.get("streaming_mode", 2)), TTS_STREAM_OPTIONS[0][1]))
+            lng_var.set(lang_val2lbl.get(new_cfg.get("text_lang", "zh"), TTS_LANG_OPTIONS[0][1]))
+            plng_var.set(lang_val2lbl.get(new_cfg.get("prompt_lang", "ja"), TTS_LANG_OPTIONS[1][1]))
+            for k, (sc, vlbl, is_i) in slider_widgets.items():
+                if k in new_cfg:
+                    val = int(round(float(new_cfg[k]))) if is_i else round(float(new_cfg[k]), 2)
+                    sc.set(val)
+                    vlbl.configure(text=f"{val}" if is_i else f"{val:.2f}")
+
+        if opt is not None:
+            def _on_prof_sel(_e=None):
+                pname = prof_var.get()
+                profs = opt.load_profiles(cfg, base_dir=tdir)
+                if pname in profs:
+                    self._apply_character_profile(pname, profs[pname], on_ui_sync=_sync_panel_from_cfg)
+
+            cb_prof.bind("<<ComboboxSelected>>", _on_prof_sel)
 
         def _after_import_weights(sel_g, sel_s):
             new_gpts = self._scan_tts_models([".ckpt"])
@@ -1202,14 +1817,36 @@ class QuickBar:
 
         act = tk.Frame(box, bg=self.BG)
         act.pack(fill="x", pady=(8, 0))
-        b_apply = self._make_btn(act, "套用模型", lambda: self._apply_current_tts_models(gpt_var.get(), sov_var.get()), padx=8)
+        b_opt = self._make_btn(
+            act,
+            "一鍵自動優化",
+            lambda: self._open_auto_opt_dialog(
+                dict(cfg, gpt_model=gpt_var.get(), sovits_model=sov_var.get()),
+                on_applied=_sync_panel_from_cfg,
+            ),
+            padx=9,
+        )
+        b_opt.configure(fg=self.CYAN)
+        b_opt.pack(side="left", padx=(0, 4))
+        b_apply = self._make_btn(act, "套用模型", lambda: self._apply_current_tts_models(gpt_var.get(), sov_var.get()), padx=7)
         b_apply.configure(fg=self.GREEN)
         b_apply.pack(side="left", padx=(0, 4))
-        self._make_btn(act, "匯入權重", lambda: self._open_import_weights_dialog(on_done=_after_import_weights), padx=7).pack(side="left", padx=(0, 4))
-        self._make_btn(act, "匯入語氣", lambda: self._open_import_ref_dialog(on_done=_after_import_ref), padx=7).pack(side="left", padx=(0, 4))
-        self._make_btn(act, "重讀", self._on_voice_replay, padx=7).pack(side="left", padx=(0, 4))
-        self._make_btn(act, "停止", self._on_voice_stop, padx=7).pack(side="left", padx=(0, 4))
-        self._make_btn(act, "紀錄", lambda: (os.makedirs(rec_root, exist_ok=True), os.startfile(rec_root)), padx=7).pack(side="right")
+        b_sl = self._make_btn(
+            act,
+            "存/讀檔",
+            lambda: self._open_save_load_dialog(
+                dict(cfg, gpt_model=gpt_var.get(), sovits_model=sov_var.get()),
+                on_loaded=_sync_panel_from_cfg,
+            ),
+            padx=6,
+        )
+        b_sl.configure(fg=self.AMBER)
+        b_sl.pack(side="left", padx=(0, 4))
+        self._make_btn(act, "匯入權重", lambda: self._open_import_weights_dialog(on_done=_after_import_weights), padx=6).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "匯入語氣", lambda: self._open_import_ref_dialog(on_done=_after_import_ref), padx=6).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "重讀", self._on_voice_replay, padx=6).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "停止", self._on_voice_stop, padx=6).pack(side="left", padx=(0, 4))
+        self._make_btn(act, "紀錄", lambda: (os.makedirs(rec_root, exist_ok=True), os.startfile(rec_root)), padx=6).pack(side="right")
 
         pw.update_idletasks()
         x = self.tts_menu_btn.winfo_rootx() - 60
@@ -1252,7 +1889,7 @@ class QuickBar:
             pass
 
     def _on_voice_reset(self):
-        if self._voice_btn_idx is None or self._voice_resetting:
+        if self._voice_btn_idx is None or self._voice_resetting or self._voice_starting:
             return
         item = self._btn_items[self._voice_btn_idx]
         self._voice_resetting = True
@@ -1261,19 +1898,19 @@ class QuickBar:
         item["widget"].configure(text="… 重啟中", fg=self.AMBER)
 
         def _do():
+            ok, err = False, ""
             try:
-                if item.get("stop_cmd"):
-                    _run_stop(item["stop_cmd"])
-                time.sleep(0.6)
-                if item.get("launch"):
-                    _run_launch(item["launch"])
+                ok, err = self._start_voice_tts_silent(stop_cmd=item.get("stop_cmd", ""))
             finally:
                 self._voice_resetting = False
                 if self._alive:
-                    try:
-                        self.root.after(3000, self.refresh_now)
-                    except Exception:
-                        pass
+                    if ok:
+                        self.root.after(0, self.refresh_now)
+                    else:
+                        def _err():
+                            self.refresh_now()
+                            messagebox.showerror("TTS 語音重啟失敗", err, parent=self.root)
+                        self.root.after(0, _err)
 
         threading.Thread(target=_do, daemon=True).start()
 
@@ -1362,14 +1999,14 @@ class QuickBar:
             return
         for idx, (item, is_on) in enumerate(zip(self._btn_items, states)):
             item["active"] = is_on
-            if idx == self._voice_btn_idx and self._voice_resetting:
+            if idx == self._voice_btn_idx and (self._voice_resetting or self._voice_starting):
                 continue
             if item["port"]:
                 item["widget"].configure(
                     text=("● " if is_on else "○ ") + item["label"],
                     fg=self.GREEN if is_on else self.FG,
                 )
-        if self.reset_btn and not self._voice_resetting:
+        if self.reset_btn and not self._voice_resetting and not self._voice_starting:
             self.reset_btn.configure(fg=self.FG)
         if self.vram_lbl is not None:
             if used_gb is not None and total_gb is not None:
